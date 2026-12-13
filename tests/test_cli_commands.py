@@ -189,6 +189,54 @@ def test_baseline_prune_refuses_explicit_cross_non_git_project_baseline(tmp_path
     assert one_baseline.read_bytes() == before
 
 
+@pytest.mark.parametrize("action,extra", [("update", ()), ("create", ()), ("create", ("--force",)), ("prune", ())])
+def test_baseline_mutations_refuse_sibling_git_project_baseline(
+    tmp_path: Path, action: str, extra: tuple[str, ...]
+):
+    one = tmp_path / "one"
+    two = tmp_path / "two"
+    _init_git_repo(one)
+    _init_git_repo(two)
+    one_baseline = one / ".promptrecon.baseline.json"
+    one_baseline.write_text('{"version": 1, "entries": ["' + "a" * 64 + '"]}\n', encoding="utf-8", newline="\n")
+    before = one_baseline.read_bytes()
+
+    result = _run(
+        "baseline", action, str(two), "--baseline", str(one_baseline), *extra, cwd=two
+    )
+
+    assert result.returncode == 2
+    assert f"baseline {action} is not allowed across different projects" in result.stderr
+    assert one_baseline.read_bytes() == before
+
+
+@pytest.mark.parametrize("action", ["audit", "diff"])
+def test_baseline_read_only_actions_allow_sibling_git_project_baseline(tmp_path: Path, action: str):
+    one = tmp_path / "one"
+    two = tmp_path / "two"
+    _init_git_repo(one)
+    _init_git_repo(two)
+    one_baseline = one / ".promptrecon.baseline.json"
+    one_baseline.write_text('{"version": 1, "entries": []}\n', encoding="utf-8", newline="\n")
+    before = one_baseline.read_bytes()
+
+    result = _run("baseline", action, str(two), "--baseline", str(one_baseline), cwd=two)
+
+    assert result.returncode == 0
+    assert one_baseline.read_bytes() == before
+
+
+def test_baseline_create_allows_external_custom_baseline(tmp_path: Path):
+    target = tmp_path / "target"
+    target.mkdir()
+    custom_baseline = tmp_path / "custom-baseline.json"
+
+    result = _run("baseline", "create", str(target), "--baseline", str(custom_baseline))
+
+    assert result.returncode == 0
+    assert json.loads(custom_baseline.read_text(encoding="utf-8"))["version"] == 2
+
+
 def test_doctor_and_baseline_audit_from_subdirectory_share_project_defaults(tmp_path: Path):
     project = tmp_path / "project"
     sub = project / "sub"

@@ -23,6 +23,7 @@ from promptrecon.reporters import (
     format_jsonl,
     format_markdown,
     format_sarif,
+    is_promptrecon_report,
     render_console,
     render_report,
 )
@@ -89,6 +90,131 @@ def test_finding_keeps_legacy_dict_and_has_canonical_record():
         "source": "worktree",
         "commit": None,
     }
+
+
+@pytest.mark.parametrize(
+    "fmt,valid_text,invalid_text",
+    [
+        ("json", format_json(ScanResult()), "{}"),
+        ("sarif", format_sarif(ScanResult()), '{"version":"2.1.0","runs":[]}'),
+        ("markdown", format_markdown(ScanResult()), "# Prompt-Recon Scan Report\n"),
+        ("csv", format_csv(ScanResult()), "wrong,header\n"),
+        ("jsonl", "", '{"rule_id":"bad"}\n'),
+    ],
+)
+def test_is_promptrecon_report_validates_each_report_format(
+    tmp_path: Path, fmt: str, valid_text: str, invalid_text: str
+):
+    suffix = {"json": ".json", "sarif": ".sarif", "markdown": ".md", "csv": ".csv", "jsonl": ".jsonl"}[fmt]
+    valid_path = tmp_path / f"valid{suffix}"
+    valid_path.write_text(valid_text, encoding="utf-8", newline="\n")
+    assert is_promptrecon_report(valid_path, expected_format=fmt)
+    if fmt == "jsonl":
+        assert not is_promptrecon_report(valid_path)
+
+    invalid_path = tmp_path / f"invalid{suffix}"
+    invalid_path.write_text(invalid_text, encoding="utf-8", newline="\n")
+    assert not is_promptrecon_report(invalid_path, expected_format=fmt)
+    assert not is_promptrecon_report(invalid_path)
+
+
+def test_is_promptrecon_report_rejects_bad_shapes_and_handles_markdown_errors(tmp_path: Path):
+    errors_path = tmp_path / "errors.md"
+    errors_path.write_text(format_markdown(ScanResult(errors=["failed"])), encoding="utf-8", newline="\n")
+    assert is_promptrecon_report(errors_path, expected_format="markdown")
+
+    malformed_markdown = tmp_path / "malformed.md"
+    malformed_markdown.write_text(
+        format_markdown(ScanResult(errors=["failed"])).replace("- failed", "failed"),
+        encoding="utf-8",
+        newline="\n",
+    )
+    assert not is_promptrecon_report(malformed_markdown, expected_format="markdown")
+
+    malformed_json = tmp_path / "malformed.json"
+    malformed_json.write_text("{", encoding="utf-8")
+    assert not is_promptrecon_report(malformed_json, expected_format="json")
+    assert not is_promptrecon_report(malformed_json)
+    assert not is_promptrecon_report(errors_path, expected_format="unknown")
+
+
+def test_is_promptrecon_report_rejects_oversized_unreadable_and_symlink_files(tmp_path: Path, monkeypatch):
+    oversized = tmp_path / "large.json"
+    with oversized.open("wb") as handle:
+        handle.truncate(64 * 1024 * 1024 + 1)
+    assert not is_promptrecon_report(oversized, expected_format="json")
+
+    target = tmp_path / "target.json"
+    target.write_text(format_json(ScanResult()), encoding="utf-8")
+    link = tmp_path / "link.json"
+    try:
+        link.symlink_to(target)
+    except (NotImplementedError, OSError):
+        pass
+    else:
+        assert not is_promptrecon_report(link, expected_format="json")
+
+    original_open = Path.open
+
+    def failing_open(path: Path, *args, **kwargs):
+        if path == target:
+            raise OSError("unreadable")
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", failing_open)
+    assert not is_promptrecon_report(target, expected_format="json")
+
+
+def test_is_promptrecon_report_empty_jsonl_requires_single_link_and_matching_suffix(tmp_path: Path):
+    empty = tmp_path / "empty.jsonl"
+    empty.write_text("", encoding="utf-8")
+    assert is_promptrecon_report(empty, expected_format="jsonl")
+    assert not is_promptrecon_report(empty)
+
+    other_suffix = tmp_path / "empty.txt"
+    other_suffix.write_text("", encoding="utf-8")
+    assert not is_promptrecon_report(other_suffix, expected_format="jsonl")
+
+    hardlink = tmp_path / "linked.jsonl"
+    try:
+        os.link(empty, hardlink)
+    except OSError:
+        return
+    assert not is_promptrecon_report(empty, expected_format="jsonl")
+
+
+def test_is_promptrecon_report_accepts_structural_finding_records(tmp_path: Path):
+    finding = _finding(redacted="[REDACTED value]", fingerprint="a" * 64)
+    result = ScanResult(findings=[finding])
+    reports = {
+        "json": ("report.json", format_json(result)),
+        "csv": ("report.csv", format_csv(result)),
+        "jsonl": ("report.jsonl", format_jsonl(result)),
+    }
+    for fmt, (filename, content) in reports.items():
+        path = tmp_path / filename
+        path.write_text(content, encoding="utf-8", newline="\n")
+        assert is_promptrecon_report(path, expected_format=fmt)
+        assert is_promptrecon_report(path)
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        lambda payload: payload.update(version=""),
+        lambda payload: payload.update(errors=[1]),
+        lambda payload: payload["summary"].update(total=True),
+        lambda payload: payload["summary"].update(extra=0),
+        lambda payload: payload.update(findings={}),
+        lambda payload: payload["findings"].append({"severity": "high"}),
+    ],
+)
+def test_is_promptrecon_report_rejects_invalid_json_shapes(tmp_path: Path, mutation):
+    payload = json.loads(format_json(ScanResult()))
+    mutation(payload)
+    path = tmp_path / "invalid.json"
+    path.write_text(json.dumps(payload), encoding="utf-8", newline="\n")
+    assert not is_promptrecon_report(path, expected_format="json")
 
 
 def test_csv_export_uses_canonical_columns_and_redacts_raw_value():

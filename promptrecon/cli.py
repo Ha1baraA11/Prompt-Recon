@@ -364,11 +364,11 @@ def cmd_baseline(args: argparse.Namespace) -> int:
             f"baseline prune is not allowed with a {reason}; "
             "run against the full target directory instead"
         )
-    if args.action == "prune" and baseline_path.exists():
+    if args.action in ("prune", "update", "create") and (baseline_path.exists() or args.action == "create"):
         owner = baseline_owner_root(baseline_path)
         if owner is not None and owner != context.project_root:
             raise ValueError(
-                "baseline prune is not allowed across different projects: "
+                f"baseline {args.action} is not allowed across different projects: "
                 f"baseline belongs to {owner}, target project is {context.project_root}"
             )
 

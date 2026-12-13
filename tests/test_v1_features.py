@@ -126,6 +126,57 @@ def test_baseline_rejects_bad_files_and_requires_force(tmp_path: Path):
     write_baseline(path, [finding], force=True)
 
 
+@pytest.mark.parametrize(
+    "scope_type,target,ref",
+    [
+        ("invalid", ".", None),
+        ("worktree", "", None),
+        ("worktree", "/absolute", None),
+        ("worktree", "C:/absolute", None),
+        ("worktree", "nested\\target", None),
+        ("worktree", "nested/../target", None),
+        ("worktree", ".", 1),
+    ],
+)
+def test_baseline_scope_rejects_invalid_values(scope_type: str, target: str, ref: object):
+    with pytest.raises(ValueError):
+        BaselineScope(scope_type, target, ref)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        None,
+        [],
+        {"type": "worktree", "target": ".", "extra": "value"},
+        {"type": "unknown", "target": "."},
+        {"type": "worktree", "target": 1},
+        {"type": "worktree", "target": ".", "ref": 1},
+        {"type": "worktree", "target": "../outside"},
+    ],
+)
+def test_baseline_scope_from_dict_rejects_invalid_shapes(value: object):
+    with pytest.raises(ValueError):
+        BaselineScope.from_dict(value)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"version": 2, "entries": [], "scope": []},
+        {"version": 2, "entries": [], "scope": {"type": "worktree", "target": "../outside"}},
+        {"version": 2, "entries": [], "scope": {"type": "worktree", "target": ".", "extra": True}},
+        {"version": 2, "entries": ["short"]},
+        {"version": 2, "entries": [1]},
+    ],
+)
+def test_load_baseline_rejects_invalid_scope_and_fingerprints(tmp_path: Path, payload: dict[str, object]):
+    path = tmp_path / "invalid-baseline.json"
+    path.write_text(json.dumps(payload), encoding="utf-8", newline="\n")
+    with pytest.raises(ValueError):
+        load_baseline(path)
+
+
 def test_compare_baseline_splits_active_stale_and_added():
     first = Finding("demo", "a.py", 1, Severity.HIGH, 1.0, "[REDACTED]", "a" * 64)
     second = Finding("demo", "b.py", 1, Severity.HIGH, 1.0, "[REDACTED]", "b" * 64)
