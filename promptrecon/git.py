@@ -135,9 +135,9 @@ def _stream_cat_file(
 
 
 def _record_object_path(
-    object_paths: dict[str, list[str]],
+    non_ignored_paths: dict[str, list[str]],
+    ignored_paths: dict[str, list[str]],
     seen_pairs: set[tuple[str, str]],
-    result: ScanResult,
     ignore_spec: pathspec.PathSpec,
     object_id: str,
     path: str,
@@ -146,10 +146,8 @@ def _record_object_path(
     if pair in seen_pairs:
         return
     seen_pairs.add(pair)
-    if ignore_spec.match_file(path):
-        result.skipped_files += 1
-        return
-    paths = object_paths.setdefault(object_id, [])
+    paths_by_oid = ignored_paths if ignore_spec.match_file(path) else non_ignored_paths
+    paths = paths_by_oid.setdefault(object_id, [])
     if path not in paths:
         paths.append(path)
 
@@ -158,9 +156,9 @@ def _add_tip_tree_paths(
     root: Path,
     ref: str,
     reachable_oids: set[str],
-    object_paths: dict[str, list[str]],
+    non_ignored_paths: dict[str, list[str]],
+    ignored_paths: dict[str, list[str]],
     seen_pairs: set[tuple[str, str]],
-    result: ScanResult,
     ignore_spec: pathspec.PathSpec,
 ) -> None:
     """Recover additional names for shared blobs in reachable tip trees.
@@ -192,7 +190,9 @@ def _add_tip_tree_paths(
             if object_id not in reachable_oids:
                 continue
             path = encoded_path.decode("utf-8", errors="surrogateescape")
-            _record_object_path(object_paths, seen_pairs, result, ignore_spec, object_id, path)
+            _record_object_path(
+                non_ignored_paths, ignored_paths, seen_pairs, ignore_spec, object_id, path
+            )
 
 
 def _find_object_history(root: Path, object_id: str, ref: str) -> tuple[str | None, dict[str, str]]:
@@ -350,7 +350,8 @@ def scan_history(
     """Scan reachable blobs and resolve introducing commits only for hits."""
     root = repo_root(root)
     result = ScanResult()
-    object_paths: dict[str, list[str]] = {}
+    non_ignored_paths: dict[str, list[str]] = {}
+    ignored_paths: dict[str, list[str]] = {}
     seen_pairs: set[tuple[str, str]] = set()
     reachable_oids: set[str] = set()
 
@@ -364,14 +365,25 @@ def scan_history(
         if not path:
             continue
         reachable_oids.add(object_id)
-        _record_object_path(object_paths, seen_pairs, result, ignore_spec, object_id, path)
+        _record_object_path(
+            non_ignored_paths, ignored_paths, seen_pairs, ignore_spec, object_id, path
+        )
 
     if reachable_oids:
-        _add_tip_tree_paths(root, ref, reachable_oids, object_paths, seen_pairs, result, ignore_spec)
-    if not object_paths:
+        _add_tip_tree_paths(
+            root,
+            ref,
+            reachable_oids,
+            non_ignored_paths,
+            ignored_paths,
+            seen_pairs,
+            ignore_spec,
+        )
+    all_object_ids = dict.fromkeys((*non_ignored_paths, *ignored_paths))
+    if not all_object_ids:
         return result
 
-    object_ids = list(object_paths)
+    object_ids = list(all_object_ids)
     metadata = _git_with_input(
         root,
         b"".join(object_id.encode("ascii") + b"\n" for object_id in object_ids),
@@ -391,32 +403,42 @@ def scan_history(
         except ValueError:
             continue
         if object_size > options.max_file_size:
-            result.skipped_files += len(object_paths.get(object_id, ()))
+            result.skipped_files += len(non_ignored_paths.get(object_id, ())) + len(
+                ignored_paths.get(object_id, ())
+            )
             continue
-        if object_id in object_paths:
+        if object_id in all_object_ids:
             eligible_oids.append(object_id)
 
     def scan_history_blob(_index: int, object_id: str, object_type: str, _size: int, raw: bytes) -> None:
-        paths = object_paths.get(object_id)
-        if not paths:
+        known_non_ignored = non_ignored_paths.get(object_id, [])
+        known_ignored = ignored_paths.get(object_id, [])
+        if not known_non_ignored and not known_ignored:
             raise GitError(f"git cat-file returned an unknown object: {object_id}")
         if object_type != "blob":
             return
         if not is_scannable_bytes(raw, options.max_file_size):
-            result.skipped_files += len(paths)
+            result.skipped_files += len(known_non_ignored or known_ignored)
             return
-        result.scanned_files += 1
-        for path in paths:
-            if path not in result.scanned_paths:
-                result.scanned_paths.append(path)
         matches = match_content(raw, rules)
         if not matches:
+            if known_non_ignored:
+                result.scanned_files += 1
+                result.scanned_paths.extend(
+                    path for path in known_non_ignored if path not in result.scanned_paths
+                )
+            else:
+                result.skipped_files += len(known_ignored)
             return
         first_commit, path_commits = _find_object_history(root, object_id, ref)
-        all_paths = list(paths)
+        all_paths = list(known_non_ignored)
         for path in path_commits:
             if path not in all_paths and not ignore_spec.match_file(path):
                 all_paths.append(path)
+        if not all_paths:
+            result.skipped_files += len(known_ignored)
+            return
+        result.scanned_files += 1
         for path in all_paths:
             if path not in result.scanned_paths:
                 result.scanned_paths.append(path)

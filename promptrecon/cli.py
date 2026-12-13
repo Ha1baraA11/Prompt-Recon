@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shlex
 import shutil
 import stat
 import sys
@@ -429,6 +430,10 @@ def cmd_hook(args: argparse.Namespace) -> int:
     if args.action == "run":
         namespace = argparse.Namespace(directory=str(root), config=None, baseline=None, staged=True, history=False, ref="--all", rules_dir=None, format="console", output=None, jsonl=None, csv=None, md=None)
         result = _scan(namespace)
+        if result.errors:
+            for error in result.errors:
+                print(f"Prompt-Recon error: {error}", file=sys.stderr)
+            return 2
         for finding in result.findings:
             print(f"[BLOCKED] {finding.path}: {finding.rule_id}:{finding.line} {finding.redacted}")
         if result.findings:
@@ -444,7 +449,15 @@ def cmd_hook(args: argparse.Namespace) -> int:
     if hook.exists() and marker not in hook.read_text(encoding="utf-8", errors="replace") and not args.force:
         raise ValueError("an existing hook was not installed by Prompt-Recon; use --force only after backing it up")
     package_root = Path(__file__).resolve().parent.parent
-    content = "\n".join(("#!/bin/sh", marker, f'export PYTHONPATH="{package_root}:$PYTHONPATH"', f'cd "{root}"', f'exec "{sys.executable}" -m promptrecon.hooks.pre_commit')) + "\n"
+    python_path_expr = f'{shlex.quote(str(package_root))}"${{PYTHONPATH:+{os.pathsep}$PYTHONPATH}}"'
+    content = "\n".join(
+        (
+            "#!/bin/sh",
+            marker,
+            f"export PYTHONPATH={python_path_expr}",
+            f"exec {shlex.quote(sys.executable)} -m promptrecon.hooks.pre_commit",
+        )
+    ) + "\n"
     hook.parent.mkdir(parents=True, exist_ok=True)
     hook.write_text(content, encoding="utf-8")
     hook.chmod(hook.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)

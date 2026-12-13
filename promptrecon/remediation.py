@@ -125,6 +125,8 @@ def _ancestor_chain(tree: ast.AST, target: ast.AST) -> list[ast.AST]:
 
 
 def _validate_os_scope(tree: ast.Module, assignment: ast.Assign | ast.AnnAssign, line_number: int) -> bool:
+    if any(isinstance(node, ast.Global) and "os" in node.names for node in ast.walk(tree)):
+        raise ValueError("cannot safely patch because module-level 'os' is dynamically rebound")
     chain = _ancestor_chain(tree, assignment)
     scopes = [node for node in chain if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
     for scope in scopes:
@@ -143,11 +145,7 @@ def _validate_os_scope(tree: ast.Module, assignment: ast.Assign | ast.AnnAssign,
     in_function = any(isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) for node in scopes)
     if _module_binds_os(tree, before_line=None if in_function else line_number):
         raise ValueError("cannot safely patch because module-level 'os' is rebound or shadowed")
-    return _module_os_import_before(tree, line_number) if not in_function else any(
-        isinstance(node, ast.Import)
-        and any(alias.name == "os" and alias.asname in (None, "os") for alias in node.names)
-        for node in tree.body
-    )
+    return _module_os_import_before(tree, line_number)
 
 
 def _module_import_index(tree: ast.Module, lines: list[str]) -> int:

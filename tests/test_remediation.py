@@ -37,6 +37,28 @@ def test_indented_function_assignment_gets_module_import_and_runs(tmp_path: Path
     assert namespace["load"]() == "from-environment"  # type: ignore[operator]
 
 
+def test_called_function_before_later_os_import_gets_early_import_and_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    path = tmp_path / "settings.py"
+    path.write_text(
+        'def read():\n    token = "fixture"\n    return token\n'
+        'value = read()\nimport os\n',
+        encoding="utf-8",
+        newline="\n",
+    )  # promptrecon: allow
+
+    preview = plan_python_patch(path, line=2)
+
+    assert preview.added_import
+    assert preview.import_line == 1
+    assert preview.patched_text.startswith("import os\ndef read():\n")
+    monkeypatch.setenv("SECURE_PROMPT_KEY", "from-environment")
+    namespace: dict[str, object] = {}
+    exec(compile(preview.patched_text, str(path), "exec"), namespace)
+    assert namespace["value"] == "from-environment"
+
+
 def test_import_respects_shebang_encoding_docstring_and_future_import(tmp_path: Path):
     path = tmp_path / "settings.py"
     path.write_text(
@@ -135,6 +157,15 @@ def test_shadowed_os_is_rejected_without_changing_file(tmp_path: Path, source: s
         plan_python_patch(path, line=source.splitlines().index(next(line for line in source.splitlines() if "token =" in line)) + 1)
 
     assert path.read_bytes() == original
+
+
+def test_global_os_is_rejected(tmp_path: Path):
+    path = tmp_path / "settings.py"
+    source = 'def read():\n    global os\n    token = "fixture"\n'
+    path.write_text(source, encoding="utf-8", newline="\n")
+
+    with pytest.raises(ValueError, match="module-level 'os' is dynamically rebound"):
+        plan_python_patch(path, line=3)
 
 
 def test_conditional_import_does_not_satisfy_module_import_requirement(tmp_path: Path):

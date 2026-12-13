@@ -142,6 +142,30 @@ def test_clean_history_never_calls_git_log(tmp_path: Path, monkeypatch: pytest.M
     assert sum(_git_subcommand(call).startswith("log ") for call in run_calls) == 0
 
 
+def test_history_keeps_nonignored_name_after_move_to_ignored_path(tmp_path: Path):
+    root = _repo(tmp_path)
+    (root / "old.py").write_text(f"payload: {_secret()}\n", encoding="utf-8", newline="\n")
+    first_commit = _commit(root, "add visible token")
+    _git(root, "mv", "old.py", "ignored.py")
+    _commit(root, "move token to ignored path")
+
+    result = git_scanning.scan_history(root, _options(root), _rules(), _ignore("ignored.py"))
+
+    assert [(finding.path, finding.commit) for finding in result.findings] == [("old.py", first_commit)]
+
+
+def test_history_skips_blob_that_only_existed_at_ignored_paths(tmp_path: Path):
+    root = _repo(tmp_path)
+    (root / "ignored.py").write_text(f"payload: {_secret()}\n", encoding="utf-8", newline="\n")
+    _commit(root, "add ignored token")
+
+    result = git_scanning.scan_history(root, _options(root), _rules(), _ignore("ignored.py"))
+
+    assert not result.findings
+    assert result.scanned_files == 0
+    assert result.skipped_files >= 1
+
+
 def test_history_reports_all_paths_for_shared_blob(tmp_path: Path):
     root = _repo(tmp_path)
     shared = f"payload: {_secret()}\n"

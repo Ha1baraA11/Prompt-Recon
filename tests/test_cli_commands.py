@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from promptrecon import __version__
+from promptrecon import __version__, cli
 from promptrecon.baseline import write_baseline_entries
 from promptrecon.config import load_config
 from promptrecon.models import Finding, ScanResult, Severity
@@ -138,6 +138,98 @@ def test_doctor_recognizes_managed_hook(tmp_path: Path):
 
     assert result.returncode == 0
     assert "[OK] Pre-commit hook: managed by Prompt-Recon" in result.stdout
+
+
+def test_shared_hook_uses_active_worktree_config_and_index_with_spaces(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    repository = tmp_path / "repository with spaces"
+    repository.mkdir()
+    environment = {
+        **os.environ,
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_SYSTEM": os.devnull,
+    }
+
+    def git(cwd: Path, *arguments: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["git", *arguments],
+            cwd=cwd,
+            env=environment,
+            capture_output=True,
+            text=True,
+            check=check,
+        )
+
+    git(repository, "init", "-q", "-b", "main")
+    git(repository, "config", "user.name", "Prompt Recon Test")
+    git(repository, "config", "user.email", "promptrecon@example.invalid")
+    git(repository, "config", "commit.gpgsign", "false")
+    (repository / ".promptrecon.toml").write_text(
+        '[[rule]]\nid = "main_marker"\ndescription = "Main marker"\n'
+        'pattern = "MAINONLY-[A-Z]{8}"\nseverity = "high"\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    (repository / "initial.txt").write_text("clean\n", encoding="utf-8", newline="\n")
+    git(repository, "add", "-A")
+    git(repository, "commit", "-qm", "initial")
+    linked = tmp_path / "linked worktree"
+    git(repository, "worktree", "add", "-qb", "linked", str(linked))
+    (linked / ".promptrecon.toml").write_text(
+        '[[rule]]\nid = "linked_marker"\ndescription = "Linked marker"\n'
+        'pattern = "LINKONLY-[A-Z]{8}"\nseverity = "high"\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+
+    monkeypatch.chdir(repository)
+    with pytest.raises(SystemExit) as install_result:
+        cli.main(["hook", "install"])
+    assert install_result.value.code == 0
+    hook = Path(git(repository, "rev-parse", "--git-path", "hooks/pre-commit").stdout.strip())
+    if not hook.is_absolute():
+        hook = repository / hook
+    hook_content = hook.read_text(encoding="utf-8")
+    assert f'cd "{repository}"' not in hook_content
+    assert sys.executable in hook_content
+    assert "PYTHONPATH" in hook_content
+
+    # The staged index carries LINKONLY while the worktree file is clean.
+    (linked / "blocked.txt").write_text("LINKONLY-ABCDEFGH\n", encoding="utf-8", newline="\n")
+    git(linked, "add", "blocked.txt")
+    (linked / "blocked.txt").write_text("clean worktree copy\n", encoding="utf-8", newline="\n")
+    blocked = git(linked, "commit", "-m", "linked rule must block", check=False)
+    assert blocked.returncode != 0
+    assert "linked_marker" in blocked.stderr
+
+    # The linked worktree does not inherit the main worktree's different rule.
+    (linked / "blocked.txt").write_text("MAINONLY-ABCDEFGH\n", encoding="utf-8", newline="\n")
+    git(linked, "add", "blocked.txt")
+    accepted = git(linked, "commit", "-m", "linked config allows main marker", check=False)
+    assert accepted.returncode == 0, accepted.stderr
+
+    (repository / "main-blocked.txt").write_text("MAINONLY-ABCDEFGH\n", encoding="utf-8", newline="\n")
+    git(repository, "add", "main-blocked.txt")
+    main_blocked = git(repository, "commit", "-m", "main rule must block", check=False)
+    assert main_blocked.returncode != 0
+    assert "main_marker" in main_blocked.stderr
+
+
+def test_hook_run_returns_two_and_prints_scan_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    repository = tmp_path / "repo"
+    repository.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=repository, check=True, capture_output=True)
+    monkeypatch.chdir(repository)
+    monkeypatch.setattr(cli, "_scan", lambda _args: ScanResult(errors=["staged scan failed"]))
+
+    with pytest.raises(SystemExit) as exit_info:
+        cli.main(["hook", "run"])
+
+    assert exit_info.value.code == 2
+    assert "Prompt-Recon error: staged scan failed" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(
