@@ -102,7 +102,8 @@ def match_content(content: str | bytes, rules: Iterable[Rule]) -> list[ContentMa
     """Find and filter secrets in content without binding them to a path."""
     if isinstance(content, bytes):
         content = content.decode("utf-8", errors="replace")
-    lines = content.splitlines() if content else []
+    content = content.removeprefix("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    lines = content.split("\n") if content else []
     line_starts = [0]
     line_starts.extend(index + 1 for index, char in enumerate(content) if char == "\n")
     candidates: list[_Candidate] = []

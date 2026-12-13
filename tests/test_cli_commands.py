@@ -63,6 +63,53 @@ def test_top_level_version_flag():
     assert result.stdout.strip() == f"promptrecon {__version__}"
 
 
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        ("scan", ".", "--config"),
+        ("doctor", ".", "--config"),
+        ("rules", "list", "--config"),
+        ("baseline", "create", ".", "--config"),
+    ],
+)
+def test_commands_reject_missing_explicit_config(tmp_path: Path, arguments: tuple[str, ...]):
+    missing = tmp_path / "missing.toml"
+    result = _run(*arguments, str(missing), cwd=tmp_path)
+    assert result.returncode == 2
+    assert str(missing) in (result.stdout + result.stderr)
+    if arguments[0] == "doctor":
+        assert "[ERROR] Config" in result.stdout
+
+
+def test_scan_rejects_missing_explicit_baseline(tmp_path: Path):
+    missing = tmp_path / "missing.json"
+    result = _run("scan", ".", "--baseline", str(missing), cwd=tmp_path)
+    assert result.returncode == 2
+    assert f"baseline does not exist: {missing}" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        ("scan", ".", "--config"),
+        ("doctor", ".", "--config"),
+        ("rules", "list", "--config"),
+        ("baseline", "create", ".", "--config"),
+    ],
+)
+def test_commands_reject_builtin_rule_id_collision(tmp_path: Path, arguments: tuple[str, ...]):
+    config = tmp_path / "collision.toml"
+    config.write_text(
+        '[[rule]]\nid = "env_secret"\ndescription = "Conflicting custom rule"\n'
+        'pattern = "SYNTHETIC-[A-Z]{8}"\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    result = _run(*arguments, str(config), cwd=tmp_path)
+    assert result.returncode == 2
+    assert "conflicts with built-in rule" in (result.stdout + result.stderr)
+
+
 def test_init_creates_directory_and_explicit_toml_targets_and_refuses_overwrite(tmp_path: Path):
     project = tmp_path / "project"
     created = _run("init", str(project))

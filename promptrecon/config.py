@@ -76,8 +76,10 @@ def parse_rule_table(
     return Rule(rule_id, description, pattern, severity, confidence, secret_group)
 
 
-def load_config(path: Path | None) -> Config:
+def load_config(path: Path | None, *, require_exists: bool = False) -> Config:
     if path is None or not path.exists():
+        if require_exists:
+            raise ValueError(f"config does not exist: {path}")
         return Config()
     try:
         raw = tomllib.loads(path.read_text(encoding="utf-8"))
@@ -100,6 +102,13 @@ def load_config(path: Path | None) -> Config:
         raise ValueError("[[rule]] must be a list of tables")
     rules: list[Rule] = []
     seen_ids: set[str] = set()
+    if raw_rules:
+        # Import lazily: the rules loader imports parse_rule_table from this module.
+        from .rules.defaults import builtin_rules
+
+        builtin_ids = {rule.id for rule in builtin_rules()}
+    else:
+        builtin_ids = set()
     for raw_rule in raw_rules:
         if not isinstance(raw_rule, dict):
             raise ValueError("each [[rule]] must be a table")
@@ -109,6 +118,8 @@ def load_config(path: Path | None) -> Config:
             raise ValueError(f"invalid custom rule: {exc}") from exc
         if rule.id in seen_ids:
             raise ValueError(f"duplicate custom rule id: {rule.id}")
+        if rule.id in builtin_ids:
+            raise ValueError(f"custom rule id conflicts with built-in rule: {rule.id}")
         seen_ids.add(rule.id)
         rules.append(rule)
     return Config(tuple(excludes), frozenset(disabled), tuple(rules), max_file_size)

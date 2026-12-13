@@ -49,8 +49,8 @@ def _scan_with_rules(args: argparse.Namespace, *, use_baseline: bool = True) -> 
         )
         args._scan_context = context
     config_path = context.config_path
-    config = load_config(config_path)
-    baseline = load_baseline(Path(args.baseline)) if use_baseline and args.baseline else None
+    config = load_config(config_path, require_exists=bool(getattr(args, "config", None)))
+    baseline = load_baseline(Path(args.baseline), require_exists=True) if use_baseline and args.baseline else None
     options = ScanOptions(root=context.target, max_file_size=config.max_file_size, source=context.source, project_root=context.project_root)
     rules = _rules(config, args.rules_dir)
     ignore_spec = build_ignore_spec(context.project_root, list(config.excludes))
@@ -133,7 +133,7 @@ def _print_scan_diagnostics(args: argparse.Namespace, result: ScanResult, rules:
         mode = "worktree"
 
     baseline_path = Path(args.baseline) if args.baseline else None
-    baseline = load_baseline(baseline_path) if baseline_path else None
+    baseline = load_baseline(baseline_path, require_exists=True) if baseline_path else None
     config_state = "found" if config_path.is_file() else "not found; using defaults"
     baseline_state = f"{baseline_path} ({len(baseline.entries) if baseline else 0} entries)" if baseline_path else "not configured (0 entries)"
     print(f"Target: {target}", file=sys.stderr)
@@ -211,7 +211,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     config_root = context.project_root if context is not None else (target.parent if target.is_file() else target)
     config_path = context.config_path if context is not None else (Path(args.config) if args.config else config_root / ".promptrecon.toml")
     try:
-        config = load_config(config_path)
+        config = load_config(config_path, require_exists=bool(args.config))
     except (OSError, ValueError) as exc:
         print(f"[ERROR] Config {config_path}: {exc}")
         config = Config()
@@ -297,7 +297,7 @@ def cmd_rules_list(args: argparse.Namespace) -> int:
             config_path = resolve_scan_context(Path(".")).config_path
         except (OSError, ValueError):
             config_path = Path(".promptrecon.toml")
-    config = load_config(config_path)
+    config = load_config(config_path, require_exists=bool(args.config))
     rules = [
         (rule, "builtin", rule.id not in config.disabled_rules)
         for rule in builtin_rules()
