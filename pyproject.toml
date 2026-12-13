@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "promptrecon"
-version = "1.0.0"
-description = "Offline secrets scanner with Git and pre-commit integration"
+version = "1.1.0"
+description = "Offline secret detection for developers and AI-assisted workflows"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
@@ -22,12 +22,20 @@ classifiers = [
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Programming Language :: Python :: 3.15",
   "Topic :: Security",
   "Environment :: Console",
 ]
 
 [project.scripts]
 promptrecon = "promptrecon.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/Ha1baraA11/Prompt-Recon"
+Repository = "https://github.com/Ha1baraA11/Prompt-Recon"
+Issues = "https://github.com/Ha1baraA11/Prompt-Recon/issues"
+Changelog = "https://github.com/Ha1baraA11/Prompt-Recon/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 dev = [
@@ -47,14 +55,6 @@ include = ["promptrecon*"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "--strict-markers"
-
-[tool.coverage.run]
-omit = [
-  "promptrecon/cli.py",
-  "promptrecon/git.py",
-  "promptrecon/__main__.py",
-  "promptrecon/hooks/*",
-]
 
 [tool.ruff]
 line-length = 120

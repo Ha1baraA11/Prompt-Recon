@@ -1,0 +1,4 @@
+include LICENSE CHANGELOG.md .promptrecon.toml.example .pre-commit-hooks.yaml
+include README*.md
+include assets/logo.png
+recursive-include promptrecon/rules *.toml
