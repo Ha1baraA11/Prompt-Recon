@@ -1,0 +1,23 @@
+[[rule]]
+id = "generic_secret"
+description = "Hard-coded credential assignment"
+pattern = '''(?<![A-Za-z0-9_])["']?(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|client[_-]?secret|private[_-]?key|auth[_-]?token|bearer[_-]?token)["']?\s*[:=]\s*(["'])([^'"\r\n]{8,})\1'''
+severity = "medium"
+confidence = 0.7
+secret_group = 2
+
+[[rule]]
+id = "env_secret"
+description = "Unquoted credential assignment in environment and config files"
+pattern = '''^[ \t]*(?:export[ \t]+)?[A-Z0-9_]*(?:PASSWORD|PASSWD|SECRET|TOKEN|API[_-]?KEY|ACCESS[_-]?KEY|CLIENT[_-]?SECRET|PRIVATE[_-]?KEY|AUTH[_-]?TOKEN|BEARER[_-]?TOKEN)[ \t]*[:=][ \t]*(?!\$|https?://|file://|/|\.{1,2}/|~/|[A-Z]:[/\\]|(?:true|false|null|none|yes|no|on|off)(?:[ \t#;]|$)|[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+[ \t]*(?:#.*)?$)([^\s#'"`;()\[\]{},]{12,})[ \t]*(?:#.*)?$'''
+severity = "medium"
+confidence = 0.7
+secret_group = 1
+
+[[rule]]
+id = "high_entropy"
+description = "High-entropy encoded secret candidate"
+pattern = '''["']([A-Za-z0-9+/=_-]{32,})["']'''
+severity = "medium"
+confidence = 0.55
+secret_group = 1

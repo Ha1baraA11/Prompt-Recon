@@ -41,6 +41,9 @@ dev = [
 [tool.setuptools.packages.find]
 include = ["promptrecon*"]
 
+[tool.setuptools.package-data]
+"promptrecon.rules" = ["*.toml"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "--strict-markers"

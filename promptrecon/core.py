@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import math
 import os
 import re
 from collections.abc import Iterable
+from dataclasses import dataclass
 from pathlib import Path
 
 import pathspec
@@ -15,7 +17,48 @@ from .baseline import Baseline
 from .models import Finding, Rule, ScanOptions, ScanResult
 
 DEFAULT_IGNORES = (".git/", ".venv/", "venv/", "__pycache__/", "node_modules/", ".promptrecon.baseline.json", ".promptrecon.toml")
-PLACEHOLDER_VALUES = {"changeme", "example", "placeholder", "your_token_here", "not-a-real-secret"}
+PLACEHOLDER_VALUES = {
+    "changeme", "changeme123", "change_me", "example", "example_key", "placeholder", "your_token_here",
+    "your-api-key", "your_api_key", "your_secret", "not-a-real-secret", "replace_me", "replace-me", "dummy",
+    "sample_secret", "sample-token", "secret", "password", "none", "null", "true", "false", "yes", "no",
+    "on", "off",
+}
+_PLACEHOLDER_MASK = re.compile(r"(?:\*{4,}|x{4,})\Z", re.IGNORECASE)
+_PLACEHOLDER_TEMPLATE = re.compile(r"(?:\$\{[^}]*\}|\{\{.*\}\}|<[^>]*>)\Z", re.DOTALL)
+_REFERENCE_VALUE = re.compile(r"(?:[a-z][a-z0-9+.-]*://|/|\.{1,2}[\\/]|~[\\/]|[A-Za-z]:[\\/])", re.IGNORECASE)
+_FILE_PATH = re.compile(r"(?:^|[\\/])[^\\/]+\.(?:cfg|conf|crt|cer|db|env|ini|js|json|key|log|pem|p12|pfx|py|sh|sqlite|toml|ts|txt|xml|yaml|yml)\Z", re.IGNORECASE)
+
+
+@functools.lru_cache(maxsize=256)
+def _compile_rule(pattern: str) -> re.Pattern[str]:
+    """Compile a rule pattern once for repeated file scans."""
+    return re.compile(pattern, re.IGNORECASE | re.MULTILINE)
+
+
+def _is_placeholder(secret: str) -> bool:
+    """Return whether a detected value is a common placeholder or reference."""
+    value = secret.strip()
+    normalized = value.casefold()
+    return (
+        not value
+        or normalized in PLACEHOLDER_VALUES
+        or value.startswith("$")
+        or _PLACEHOLDER_TEMPLATE.fullmatch(value) is not None
+        or _PLACEHOLDER_MASK.fullmatch(value) is not None
+        or _REFERENCE_VALUE.match(value) is not None
+        or _FILE_PATH.search(value) is not None
+    )
+
+
+@dataclass(frozen=True)
+class _Candidate:
+    rule: Rule
+    secret: str
+    start: int
+    end: int
+    line: int
+    tier: int
+    severity_rank: int
 
 
 def redact(secret: str) -> str:
@@ -44,31 +87,55 @@ def _has_allowlist(content: str, line: int) -> bool:
     return "promptrecon: allow" in current.lower() or "promptrecon: allow-next-line" in previous.lower()
 
 
-def _extract_secret(match: re.Match[str], rule: Rule) -> str:
-    if rule.secret_group is not None:
-        return match.group(rule.secret_group)
-    return match.group(0)
-
-
 def scan_content(content: str | bytes, rules: Iterable[Rule], path: str, *, source: str = "worktree", commit: str | None = None) -> list[Finding]:
     """Scan content without retaining raw secrets in returned findings."""
     if isinstance(content, bytes):
         content = content.decode("utf-8", errors="replace")
-    findings: list[Finding] = []
+    candidates: list[_Candidate] = []
+    severity_ranks = {"low": 0, "medium": 1, "high": 2, "critical": 3}
     for rule in rules:
-        expression = re.compile(rule.pattern, re.IGNORECASE | re.MULTILINE)
+        expression = _compile_rule(rule.pattern)
         for match in expression.finditer(content):
-            secret = _extract_secret(match, rule)
-            line = content.count("\n", 0, match.start()) + 1
+            secret_span = match.span(rule.secret_group) if rule.secret_group is not None else match.span(0)
+            start, end = secret_span
+            secret = match.group(rule.secret_group) if rule.secret_group is not None else match.group(0)
+            if secret is None or start == -1 or end <= start:
+                continue
+            line = content.count("\n", 0, start) + 1
             if rule.id == "high_entropy" and (_entropy(secret) < 4.2 or len(set(secret)) < 10):
                 continue
-            if _has_allowlist(content, line) or secret.lower() in PLACEHOLDER_VALUES or "${" in secret:
+            tier = 1 if rule.id == "high_entropy" else 2 if rule.id in {"generic_secret", "env_secret"} else 3
+            if _has_allowlist(content, line):
                 continue
-            findings.append(Finding(
-                rule_id=rule.id, path=path, line=line, severity=rule.severity, confidence=rule.confidence,
-                redacted=redact(secret), fingerprint=fingerprint(rule.id, path, secret), source=source, commit=commit,
+            if _is_placeholder(secret) and not (tier == 3 and rule.id in {"database_url", "slack_webhook", "discord_webhook"}):
+                continue
+            candidates.append(_Candidate(
+                rule=rule, secret=secret, start=start, end=end, line=line, tier=tier,
+                severity_rank=severity_ranks[rule.severity.value],
             ))
-    return findings
+
+    candidates.sort(key=lambda candidate: (
+        -candidate.tier, -candidate.severity_rank, -candidate.rule.confidence,
+        -(candidate.end - candidate.start), candidate.rule.id, candidate.start, candidate.end,
+    ))
+    accepted: list[_Candidate] = []
+    accepted_spans: list[tuple[int, int]] = []
+    for candidate in candidates:
+        if any(candidate.start < end and candidate.end > start for start, end in accepted_spans):
+            continue
+        accepted.append(candidate)
+        accepted_spans.append((candidate.start, candidate.end))
+
+    findings_with_spans = [
+        (Finding(
+            rule_id=candidate.rule.id, path=path, line=candidate.line, severity=candidate.rule.severity,
+            confidence=candidate.rule.confidence, redacted=redact(candidate.secret),
+            fingerprint=fingerprint(candidate.rule.id, path, candidate.secret), source=source, commit=commit,
+        ), candidate.start)
+        for candidate in accepted
+    ]
+    findings_with_spans.sort(key=lambda item: (item[0].line, item[1], item[0].rule_id))
+    return [finding for finding, _ in findings_with_spans]
 
 
 def is_scannable_bytes(raw: bytes, max_file_size: int) -> bool:

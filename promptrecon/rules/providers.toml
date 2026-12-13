@@ -1,0 +1,187 @@
+[[rule]]
+id = "aws_access_key"
+description = "AWS access key ID"
+pattern = '''\b(?:AKIA|ASIA)[A-Z0-9]{16}\b'''
+severity = "high"
+
+[[rule]]
+id = "github_token"
+description = "GitHub classic or fine-grained token"
+pattern = '''\b(?:gh[pousr]_[A-Za-z0-9_]{30,}|github_pat_[A-Za-z0-9_]{22,})\b'''
+severity = "critical"
+
+[[rule]]
+id = "gitlab_token"
+description = "GitLab token"
+pattern = '''\bgl(?:pat|rt|dt|oath)-[A-Za-z0-9_-]{20,}\b'''
+severity = "high"
+
+[[rule]]
+id = "openai_api_key"
+description = "OpenAI API key"
+pattern = '''\bsk-(?:(?:proj|svcacct|admin|None)-[A-Za-z0-9_-]{20,}|[A-Za-z0-9]{20,})\b'''
+severity = "critical"
+
+[[rule]]
+id = "anthropic_api_key"
+description = "Anthropic API key"
+pattern = '''\bsk-ant-(?:api\d{2}-)?[A-Za-z0-9_-]{20,}\b'''
+severity = "critical"
+
+[[rule]]
+id = "huggingface_token"
+description = "Hugging Face token"
+pattern = '''\bhf_[A-Za-z0-9]{20,}\b'''
+severity = "high"
+
+[[rule]]
+id = "slack_token"
+description = "Slack token"
+pattern = '''\bxox[baprs]-[A-Za-z0-9-]{20,}\b'''
+severity = "high"
+
+[[rule]]
+id = "stripe_key"
+description = "Stripe secret or restricted key"
+pattern = '''\b[rs]k_(?:live|test)_[A-Za-z0-9]{16,}\b'''
+severity = "high"
+
+[[rule]]
+id = "npm_token"
+description = "npm access token"
+pattern = '''\bnpm_[A-Za-z0-9]{20,}\b'''
+severity = "high"
+
+[[rule]]
+id = "pypi_token"
+description = "PyPI API token"
+pattern = '''\bpypi-[A-Za-z0-9_-]{20,}\b'''
+severity = "high"
+
+[[rule]]
+id = "google_api_key"
+description = "Google API key"
+pattern = '''\bAIza[0-9A-Za-z_-]{35}\b'''
+severity = "high"
+
+[[rule]]
+id = "private_key"
+description = "Private key material"
+pattern = '''-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----(?:[\s\S]{1,8192}?-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----)?'''
+severity = "critical"
+
+[[rule]]
+id = "jwt"
+description = "JSON Web Token"
+pattern = '''\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b'''
+severity = "medium"
+confidence = 0.75
+
+[[rule]]
+id = "database_url"
+description = "Credential-bearing database or message broker URL"
+pattern = '''\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|rediss|amqps?):\/\/[^\s:@/]+:[^\s@/]+@'''
+severity = "high"
+
+[[rule]]
+id = "openrouter_api_key"
+description = "OpenRouter API key"
+pattern = '''\bsk-or-v1-[A-Fa-f0-9]{32,}\b'''
+severity = "critical"
+
+[[rule]]
+id = "groq_api_key"
+description = "Groq API key"
+pattern = '''\bgsk_[A-Za-z0-9]{20,}\b'''
+severity = "high"
+
+[[rule]]
+id = "xai_api_key"
+description = "xAI API key"
+pattern = '''\bxai-[A-Za-z0-9_-]{20,}\b'''
+severity = "high"
+
+[[rule]]
+id = "perplexity_api_key"
+description = "Perplexity API key"
+pattern = '''\bpplx-[A-Za-z0-9]{20,}\b'''
+severity = "high"
+
+[[rule]]
+id = "replicate_api_token"
+description = "Replicate API token"
+pattern = '''\br8_[A-Za-z0-9]{20,}\b'''
+severity = "high"
+
+[[rule]]
+id = "alibaba_cloud_access_key"
+description = "Alibaba Cloud access key ID"
+pattern = '''\bLTAI[A-Za-z0-9]{12,20}\b'''
+severity = "high"
+
+[[rule]]
+id = "tencent_cloud_secret_id"
+description = "Tencent Cloud secret ID"
+pattern = '''\bAKID[A-Za-z0-9]{32}\b'''
+severity = "high"
+
+[[rule]]
+id = "azure_storage_connection_string"
+description = "Azure Storage connection string"
+pattern = '''DefaultEndpointsProtocol=https?;AccountName=[^;\s]+;AccountKey=[A-Za-z0-9+/=]{20,}'''
+severity = "critical"
+
+[[rule]]
+id = "cloudflare_api_token"
+description = "Cloudflare API token assignment"
+pattern = '''(?:\bcloudflare[_-]?(?:api[_-]?)?token\s*[:=]\s*["']?([A-Za-z0-9_-]{32,})["']?)'''
+severity = "high"
+secret_group = 1
+
+[[rule]]
+id = "supabase_token"
+description = "Supabase access token"
+pattern = '''\bsbp_[a-f0-9]{40}\b'''
+severity = "high"
+
+[[rule]]
+id = "slack_webhook"
+description = "Slack incoming webhook URL"
+pattern = '''https://hooks\.slack\.com/services/T[A-Z0-9]+/B[A-Z0-9]+/[A-Za-z0-9]+'''
+severity = "high"
+
+[[rule]]
+id = "discord_webhook"
+description = "Discord webhook URL"
+pattern = '''https://(?:ptb\.|canary\.)?discord(?:app)?\.com/api/webhooks/\d{17,20}/[A-Za-z0-9_-]{30,}'''
+severity = "high"
+
+[[rule]]
+id = "telegram_bot_token"
+description = "Telegram bot token"
+pattern = '''\b\d{8,10}:AA[A-Za-z0-9_-]{33}\b'''
+severity = "high"
+
+[[rule]]
+id = "docker_pat"
+description = "Docker personal access token"
+pattern = '''\bdckr_pat_[A-Za-z0-9_-]{20,}\b'''
+severity = "high"
+
+[[rule]]
+id = "vercel_token"
+description = "Vercel access token"
+pattern = '''\bvercel_[A-Za-z0-9_-]{20,}\b'''
+severity = "high"
+
+[[rule]]
+id = "digitalocean_token"
+description = "DigitalOcean access token"
+pattern = '''\bdo[por]_v1_[a-f0-9]{64}\b'''
+severity = "high"
+
+[[rule]]
+id = "sendgrid_api_key"
+description = "SendGrid API key"
+pattern = '''\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{32,}\b'''
+severity = "high"
