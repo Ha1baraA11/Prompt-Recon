@@ -162,6 +162,46 @@ def test_staged_scan_ignores_unstaged_only_config_and_missing_targets_return_two
     assert history_missing_head.returncode == 2
 
 
+def test_scan_history_rejects_flag_like_ref_with_exit_two(tmp_path: Path):
+    repository = tmp_path / "repo"
+    _init_git_repo(repository)
+    result = _run("scan", "--history", "--ref", "--bad", cwd=repository)
+    assert result.returncode == 2
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows symlink creation may require elevated privileges")
+def test_cli_staged_and_history_ignore_worktree_symlink_at_target(tmp_path: Path):
+    repository = tmp_path / "symlink-repo"
+    _init_git_repo(repository)
+    env = {
+        **os.environ,
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_SYSTEM": os.devnull,
+    }
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=repository, check=True, capture_output=True, env=env)
+    subprocess.run(["git", "config", "user.email", "test@example.invalid"], cwd=repository, check=True, capture_output=True, env=env)
+    subprocess.run(["git", "config", "commit.gpgsign", "false"], cwd=repository, check=True, capture_output=True, env=env)
+    secret_value = "ghp_" + "9" * 36
+    target = repository / "secret.py"
+    target.write_text(f'value = "{secret_value}"\n', encoding="utf-8", newline="\n")
+    subprocess.run(["git", "add", "secret.py"], cwd=repository, check=True, capture_output=True, env=env)
+    subprocess.run(["git", "commit", "-m", "add secret"], cwd=repository, check=True, capture_output=True, env=env)
+    staged_secret = "ghp_" + "8" * 36
+    target.write_text(f'value = "{staged_secret}"\n', encoding="utf-8", newline="\n")
+    subprocess.run(["git", "add", "secret.py"], cwd=repository, check=True, capture_output=True, env=env)
+    outside = tmp_path / "clean.py"
+    outside.write_text("clean = True\n", encoding="utf-8", newline="\n")
+    target.unlink()
+    target.symlink_to(outside)
+
+    staged_target = _run("scan", str(target), "--staged", "--format", "json", "--output", "-", cwd=tmp_path)
+    history_target = _run("scan", str(target), "--history", "--format", "json", "--output", "-", cwd=tmp_path)
+    assert staged_target.returncode == 1
+    assert history_target.returncode == 1
+    assert [item["path"] for item in json.loads(staged_target.stdout)["findings"]] == ["secret.py"]
+    assert all(item["path"] == "secret.py" for item in json.loads(history_target.stdout)["findings"])
+
+
 @pytest.mark.parametrize(
     "arguments",
     [

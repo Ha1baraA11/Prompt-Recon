@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import threading
 from collections.abc import Callable, Sequence
@@ -21,14 +22,33 @@ class GitError(RuntimeError):
 
 def _resolve_target_scope(repo: Path, options: ScanOptions) -> tuple[str | None, bool]:
     resolved_repo = repo.resolve()
-    resolved_target = options.root.resolve()
-    if resolved_target == resolved_repo:
+    lexical_target = Path(os.path.abspath(options.root))
+    base = next(
+        (candidate for candidate in (lexical_target, *lexical_target.parents)
+         if candidate.is_dir() and not candidate.is_symlink() and candidate.resolve() == resolved_repo),
+        None,
+    )
+    if base is None:
+        try:
+            rel = lexical_target.relative_to(resolved_repo).as_posix()
+        except ValueError as exc:
+            raise ValueError(f"scan target is outside Git repository: {options.root}") from exc
+    elif lexical_target == base:
         return None, False
+    else:
+        rel = lexical_target.relative_to(base).as_posix()
+    return rel, False
+
+
+def _validate_history_ref(root: Path, ref: str) -> str:
+    if ref == "--all":
+        return ref
+    if not ref or ref.startswith("-"):
+        raise ValueError(f"invalid history ref {ref}")
     try:
-        rel = resolved_target.relative_to(resolved_repo).as_posix()
-    except ValueError as exc:
-        raise ValueError(f"scan target is outside Git repository: {options.root}") from exc
-    return rel, resolved_target.is_file()
+        return _git(root, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}").decode().strip()
+    except GitError as exc:
+        raise ValueError(f"invalid history ref {ref}: {exc}") from exc
 
 
 def _path_in_scope(path: str, target_rel: str | None, target_is_file: bool) -> bool:
@@ -209,7 +229,8 @@ def _add_tip_tree_paths(
 
     for tree_ref in refs:
         try:
-            listing = _git(root, "ls-tree", "-r", "-z", "--full-tree", tree_ref)
+            resolved_tree = _git(root, "rev-parse", "--verify", "--end-of-options", f"{tree_ref}^{{tree}}").decode().strip()
+            listing = _git(root, "ls-tree", "-r", "-z", "--full-tree", resolved_tree, "--")
         except GitError:
             # A ref may point directly to a tag or blob rather than a tree-ish.
             continue
@@ -245,6 +266,7 @@ def _find_object_history(root: Path, object_id: str, ref: str) -> tuple[str | No
         "-z",
         "--format=%x01%H",
         f"--find-object={object_id}",
+        "--",
     )
     first_commit: str | None = None
     current_commit: str | None = None
@@ -297,7 +319,7 @@ def repo_root(root: Path) -> Path:
 def read_staged_blob(root: Path, path: str) -> bytes | None:
     """Read a regular blob at a path from the current Git index."""
     listing = _git(root, "ls-files", "--stage", "-z", "--", path)
-    regular_stage_zero = False
+    object_id: bytes | None = None
     for entry in listing.split(b"\0"):
         if not entry:
             continue
@@ -306,11 +328,11 @@ def read_staged_blob(root: Path, path: str) -> bytes | None:
         if not separator or encoded_path.decode("utf-8", errors="surrogateescape") != path:
             continue
         if len(fields) == 3 and fields[0] in (b"100644", b"100755") and fields[2] == b"0":
-            regular_stage_zero = True
+            object_id = fields[1]
             break
-    if not regular_stage_zero:
+    if object_id is None:
         return None
-    return _git(root, "cat-file", "blob", f":{path}")
+    return _git(root, "cat-file", "blob", object_id.decode("ascii"))
 
 
 def staged_ignore_file_texts(root: Path) -> dict[str, str]:
@@ -334,11 +356,9 @@ def _staged_target_is_file(root: Path, target_rel: str | None) -> bool:
 
 
 def _validate_staged_target(root: Path, options: ScanOptions, target_rel: str | None) -> bool:
-    target = options.root.resolve()
-    if target.exists():
-        return target.is_file()
+    target = options.root
     if target_rel is None:
-        raise ValueError(f"scan target does not exist: {target}")
+        return False
     exact_file = _staged_target_is_file(root, target_rel)
     if exact_file:
         return True
@@ -349,18 +369,21 @@ def _validate_staged_target(root: Path, options: ScanOptions, target_rel: str | 
         for path in listing.split(b"\0") if path
     ):
         return False
+    # Empty, ordinary worktree directories have no index entries but have
+    # historically been accepted as an empty staged scope. Ignore symlinks.
+    if target.is_dir() and not target.is_symlink():
+        return False
     raise ValueError(f"scan target does not exist: {target}")
 
 
 def _validate_history_target(root: Path, options: ScanOptions, target_rel: str | None, ref: str) -> bool:
-    target = options.root.resolve()
-    if target.exists():
-        return target.is_file()
+    target = options.root
+    validated_ref = _validate_history_ref(root, ref)
     if target_rel is None:
-        raise ValueError(f"scan target does not exist: {target}")
+        return False
     # --name-only examines every relevant commit in the selected ref history;
     # unlike ls-tree, git log accepts --all as a revision-set selector.
-    revision_args = ["--all"] if ref == "--all" else [ref]
+    revision_args = ["--all"] if ref == "--all" else [validated_ref]
     args = ["log", *revision_args, "--format=", "--name-only", "-z", "--", target_rel]
     try:
         names = _git(root, *args).split(b"\0")
@@ -382,6 +405,8 @@ def _validate_history_target(root: Path, options: ScanOptions, target_rel: str |
         exact = target_rel in decoded_names
         descendants = any(name.startswith(target_rel.rstrip("/") + "/") for name in decoded_names)
     if not exact and not descendants:
+        if target.is_dir() and not target.is_symlink():
+            return False
         raise ValueError(f"scan target does not exist in {ref} history: {target}")
     return exact and not descendants
 
@@ -398,7 +423,7 @@ def scan_staged(
     target_is_file = _validate_staged_target(root, options, target_rel)
     result = ScanResult()
     scanned_paths: set[str] = set()
-    paths: list[str] = []
+    paths: list[tuple[str, str]] = []
     raw_diff = _git(
         root,
         "diff",
@@ -420,7 +445,7 @@ def scan_staged(
         if len(parts) < 5 or not parts[0].startswith(b":"):
             result.errors.append("could not parse staged Git diff metadata")
             continue
-        _old_mode, new_mode, _old_oid, _new_oid, status = parts[:5]
+        _old_mode, new_mode, _old_oid, new_oid, status = parts[:5]
         path_count = 2 if status[:1] in (b"R", b"C") else 1
         entry_paths = raw_fields[cursor : cursor + path_count]
         cursor += path_count
@@ -439,25 +464,25 @@ def scan_staged(
         if not target_is_file and ignore_spec.match_file(path):
             result.skipped_files += 1
             continue
-        paths.append(path)
+        paths.append((path, new_oid.decode("ascii")))
 
     if not paths:
         return result
 
-    specs = [f":{path}" for path in paths]
+    object_ids = [object_id for _path, object_id in paths]
     try:
         metadata_lines = _git_with_input(
             root,
-            b"".join(spec.encode("utf-8", errors="surrogateescape") + b"\n" for spec in specs),
+            b"".join(object_id.encode("ascii") + b"\n" for object_id in object_ids),
             "cat-file",
             "--batch-check=%(objecttype) %(objectsize)",
         ).splitlines()
     except GitError as exc:
-        result.errors.extend(f"cannot read staged blob for {path}: {exc}" for path in paths)
+        result.errors.extend(f"cannot read staged blob for {path}: {exc}" for path, _oid in paths)
         return result
     eligible_specs: list[str] = []
     eligible_paths: list[str] = []
-    for index, path in enumerate(paths):
+    for index, (path, object_id) in enumerate(paths):
         if index >= len(metadata_lines):
             result.errors.append(f"cannot read staged blob for {path}: missing cat-file metadata")
             continue
@@ -481,7 +506,7 @@ def scan_staged(
             result.skipped_files += 1
             result.unverified_files += 1
             continue
-        eligible_specs.append(specs[index])
+        eligible_specs.append(object_id)
         eligible_paths.append(path)
 
     def scan_staged_blob(index: int, _object_id: str, object_type: str, _size: int, raw: bytes) -> None:
@@ -517,25 +542,38 @@ def scan_history(
 ) -> ScanResult:
     """Scan reachable blobs and resolve introducing commits only for hits."""
     root = repo_root(root)
+    validated_ref = _validate_history_ref(root, ref)
     target_rel, _ = _resolve_target_scope(root, options)
     target_is_file = _validate_history_target(root, options, target_rel, ref)
     result = ScanResult()
     scanned_paths: set[str] = set()
     non_ignored_paths: dict[str, list[str]] = {}
     ignored_paths: dict[str, list[str]] = {}
+    tip_non_ignored_paths: dict[str, list[str]] = {}
+    tip_ignored_paths: dict[str, list[str]] = {}
     seen_pairs: set[tuple[str, str]] = set()
     reachable_oids: set[str] = set()
 
-    rev_list_args = ["rev-list", "--objects", ref]
+    rev_list_args = ["rev-list", "--objects", "--all" if ref == "--all" else validated_ref, "--"]
     if target_rel is not None:
-        rev_list_args.extend(("--", target_rel))
-    for rev_list_line in _git(root, *rev_list_args).decode(
-        "utf-8", errors="surrogateescape"
-    ).splitlines():
-        try:
-            object_id, path = rev_list_line.split(" ", 1)
-        except ValueError:
+        rev_list_args.append(target_rel)
+    rev_list_text = _git(root, *rev_list_args).decode("utf-8", errors="surrogateescape")
+    parsed_objects: list[tuple[str, str]] = []
+    last_has_path = False
+    for line in rev_list_text.split("\n"):
+        if not line:
             continue
+        oid, separator, path = line.partition(" ")
+        is_oid = len(oid) in (40, 64) and all(char in "0123456789abcdefABCDEF" for char in oid)
+        if is_oid and separator:
+            parsed_objects.append((oid, path))
+            last_has_path = bool(path)
+        elif is_oid and not separator:
+            last_has_path = False
+        elif last_has_path and parsed_objects:
+            prior_oid, prior_path = parsed_objects[-1]
+            parsed_objects[-1] = (prior_oid, prior_path + "\n" + line)
+    for object_id, path in parsed_objects:
         if not path:
             continue
         reachable_oids.add(object_id)
@@ -545,17 +583,29 @@ def scan_history(
         )
 
     if reachable_oids:
+        tip_seen_pairs: set[tuple[str, str]] = set()
         _add_tip_tree_paths(
             root,
-            ref,
+            "--all" if ref == "--all" else validated_ref,
             reachable_oids,
-            non_ignored_paths,
-            ignored_paths,
-            seen_pairs,
+            tip_non_ignored_paths,
+            tip_ignored_paths,
+            tip_seen_pairs,
             ignore_spec,
             target_rel,
             target_is_file,
         )
+    # Keep rev-list's line-oriented names as hints. Tip trees and later raw
+    # logs carry authoritative NUL-delimited names for secret-hit blobs.
+    for source, destination in (
+        (tip_non_ignored_paths, non_ignored_paths),
+        (tip_ignored_paths, ignored_paths),
+    ):
+        for object_id, object_paths in source.items():
+            current = destination.setdefault(object_id, [])
+            for path in object_paths:
+                if path not in current:
+                    current.append(path)
     all_object_ids = dict.fromkeys((*non_ignored_paths, *ignored_paths))
     if not all_object_ids:
         return result
@@ -610,8 +660,8 @@ def scan_history(
             else:
                 result.skipped_files += len(known_ignored)
             return
-        first_commit, path_commits = _find_object_history(root, object_id, ref)
-        all_paths = list(known_non_ignored)
+        first_commit, path_commits = _find_object_history(root, object_id, "--all" if ref == "--all" else validated_ref)
+        all_paths = list(tip_non_ignored_paths.get(object_id, []))
         for path in path_commits:
             if (
                 _path_in_scope(path, target_rel, target_is_file)
@@ -619,6 +669,8 @@ def scan_history(
                 and path not in all_paths
             ):
                 all_paths.append(path)
+        if not all_paths:
+            all_paths = list(known_non_ignored)
         if not all_paths:
             result.skipped_files += len(known_ignored)
             return

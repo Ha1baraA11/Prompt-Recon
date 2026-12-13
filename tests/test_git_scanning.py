@@ -699,6 +699,101 @@ def test_unicode_and_space_paths_work_in_worktree_staged_and_history_scans(
     )
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows symlink creation may require elevated privileges")
+def test_git_scans_ignore_replaced_worktree_symlink_at_target(tmp_path: Path):
+    root = _repo(tmp_path)
+    target = root / "secret.py"
+    target.write_text(f"payload: {_secret()}\n", encoding="utf-8", newline="\n")
+    _git(root, "add", "secret.py")
+    _commit(root, "add secret")
+    # Keep the same secret blob staged as a change after recording it in
+    # history, so both scanners have Git data independent of the worktree.
+    _git(root, "update-index", "--force-remove", "secret.py")
+    staged_payload = f"payload: RECON_TOKEN_{'B8' * 8}\n".encode()
+    object_id = _REAL_RUN(
+        ["git", "hash-object", "-w", "--stdin"], cwd=root, input=staged_payload,
+        capture_output=True, check=True,
+        env={**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull},
+    ).stdout.decode().strip()
+    _git(root, "update-index", "--add", "--cacheinfo", f"100644,{object_id},secret.py")
+    outside = tmp_path / "clean.txt"
+    outside.write_text("clean content\n", encoding="utf-8", newline="\n")
+    target.unlink()
+    target.symlink_to(outside)
+
+    staged_all = git_scanning.scan_staged(root, _options(root), _rules(), _ignore())
+    staged_target = git_scanning.scan_staged(root, _options(target), _rules(), _ignore())
+    history_all = git_scanning.scan_history(root, _options(root), _rules(), _ignore())
+    history_target = git_scanning.scan_history(root, _options(target), _rules(), _ignore())
+
+    assert [finding.path for finding in staged_all.findings] == ["secret.py"]
+    assert [finding.path for finding in staged_target.findings] == ["secret.py"]
+    assert [finding.path for finding in history_all.findings] == ["secret.py"]
+    assert [finding.path for finding in history_target.findings] == ["secret.py"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows does not permit newline in filenames")
+def test_newline_filename_scans_staged_and_history_without_phantom_paths(tmp_path: Path):
+    root = _repo(tmp_path)
+    filename = "bad\nname.txt"
+    (root / filename).write_text(f"payload: {_secret()}\n", encoding="utf-8", newline="\n")
+    _git(root, "add", "--", filename)
+
+    staged = git_scanning.scan_staged(root, _options(root), _rules(), _ignore())
+    assert not staged.errors
+    assert [(finding.path) for finding in staged.findings] == [filename]
+
+    _commit(root, "add newline path")
+    # Follow with a second commit removing the file so rev-list emits multiple
+    # commits and tip trees no longer contain the newline path.
+    (root / filename).unlink()
+    (root / "clean.txt").write_text("clean\n", encoding="utf-8", newline="\n")
+    _git(root, "add", "-A")
+    _commit(root, "remove newline path")
+    history = git_scanning.scan_history(root, _options(root), _rules(), _ignore())
+    assert history.scanned_files == 2
+    assert len(history.findings) == 1
+    assert history.findings[0].path == filename
+
+
+def test_history_ref_is_unambiguous_when_it_matches_a_path(tmp_path: Path):
+    root = _repo(tmp_path)
+    (root / "main").write_text(f"payload: {_secret()}\n", encoding="utf-8", newline="\n")
+    (root / "nested").mkdir()
+    (root / "nested" / "secret.py").write_text(
+        f"payload: {_secret()}\n", encoding="utf-8", newline="\n"
+    )
+    _commit(root, "add path collisions")
+    _git(root, "branch", "nested")
+
+    full = git_scanning.scan_history(root, _options(root), _rules(), _ignore(), ref="main")
+    targeted = git_scanning.scan_history(root, _options(root / "main"), _rules(), _ignore(), ref="main")
+    assert {finding.path for finding in full.findings} == {"main", "nested/secret.py"}
+    assert [finding.path for finding in targeted.findings] == ["main"]
+
+    with pytest.raises(ValueError, match="invalid history ref"):
+        git_scanning.scan_history(root, _options(root), _rules(), _ignore(), ref="--bad")
+    with pytest.raises(ValueError, match="invalid history ref"):
+        git_scanning.scan_history(root, _options(root), _rules(), _ignore(), ref="no-such-ref")
+
+
+def test_git_scope_handles_empty_dirs_and_rejects_outside_targets(tmp_path: Path):
+    root = _repo(tmp_path)
+    (root / "tracked.txt").write_text("clean\n", encoding="utf-8", newline="\n")
+    _commit(root, "initial")
+    empty_dir = root / "empty"
+    empty_dir.mkdir()
+    outside = tmp_path / "outside.txt"
+    outside.write_text("clean\n", encoding="utf-8", newline="\n")
+
+    assert git_scanning.scan_staged(root, _options(empty_dir), _rules(), _ignore()).findings == []
+    assert git_scanning.scan_history(root, _options(empty_dir), _rules(), _ignore()).findings == []
+    with pytest.raises(ValueError, match="outside Git repository"):
+        git_scanning.scan_staged(root, _options(outside), _rules(), _ignore())
+    with pytest.raises(ValueError, match="outside Git repository"):
+        git_scanning.scan_history(root, _options(outside), _rules(), _ignore())
+
+
 def test_history_many_files_across_commits_remains_fast(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     root = _repo(tmp_path)
     for batch in range(4):
