@@ -7,6 +7,7 @@ import io
 import json
 import os
 import re
+import stat
 import sys
 import tempfile
 from collections.abc import Iterable
@@ -36,25 +37,6 @@ SARIF_LEVEL_MAP: dict[Severity, str] = {
     Severity.MEDIUM: "warning",
     Severity.LOW: "note",
 }
-
-
-def _matches_path(destination: Path, candidate: Path) -> bool:
-    """Return whether two paths identify the same file, including links."""
-    if destination.resolve() == candidate.resolve():
-        return True
-    if destination.exists() and candidate.exists():
-        try:
-            return os.path.samefile(destination, candidate)
-        except OSError:
-            return False
-    return False
-
-
-def _is_within_root(destination: Path, root: Path) -> bool:
-    try:
-        return destination.resolve().is_relative_to(root.resolve())
-    except OSError:
-        return False
 
 
 def _is_hex_sha256(value: object) -> bool:
@@ -444,25 +426,59 @@ def render_report(
         protected_paths = tuple(protected_paths)
         always_protected_paths = tuple(always_protected_paths)
         protected_roots = tuple(protected_roots)
-        if destination.exists() and destination.is_dir():
+        destination_resolved = destination.resolve()
+        destination_exists = False
+        destination_stat: os.stat_result | None = None
+        try:
+            destination_stat = destination.stat()
+            destination_exists = True
+        except OSError:
+            pass
+        destination_is_symlink = destination.is_symlink()
+        destination_parent_name = destination.parent.resolve() / destination.name
+        if destination_exists and destination_stat is not None and stat.S_ISDIR(destination_stat.st_mode):
             raise ValueError(f"report output path is a directory: {destination}")
-        if ".git" in destination.resolve().parts or ".git" in destination.parts:
+        if ".git" in destination_resolved.parts or ".git" in destination.parts:
             raise ValueError(f"refusing to write report inside a .git directory: {destination}")
-        if any(_matches_path(destination, candidate) for candidate in always_protected_paths):
+
+        candidate_cache: dict[Path, tuple[Path, os.stat_result | None]] = {}
+        for candidate in (*always_protected_paths, *protected_paths):
+            if candidate in candidate_cache:
+                continue
+            candidate_resolved = candidate.resolve()
+            candidate_stat: os.stat_result | None = None
+            if destination_exists:
+                try:
+                    candidate_stat = candidate.stat()
+                except OSError:
+                    pass
+            candidate_cache[candidate] = (candidate_resolved, candidate_stat)
+
+        def matches_protected(candidate: Path) -> bool:
+            candidate_resolved, candidate_stat = candidate_cache[candidate]
+            if destination_resolved == candidate_resolved:
+                return True
+            return (
+                destination_stat is not None
+                and candidate_stat is not None
+                and os.path.samestat(destination_stat, candidate_stat)
+            )
+
+        if any(matches_protected(candidate) for candidate in always_protected_paths):
             raise ValueError(f"refusing to overwrite protected input/state file: {destination}")
 
-        matches_protected_path = any(_matches_path(destination, candidate) for candidate in protected_paths)
-        within_protected_root = destination.exists() and any(
-            _is_within_root(destination, root) for root in protected_roots
+        matches_protected_path = any(matches_protected(candidate) for candidate in protected_paths)
+        within_protected_root = destination_exists and any(
+            destination_resolved.is_relative_to(root.resolve()) for root in protected_roots
         )
         if matches_protected_path or within_protected_root:
             # A report reached through an alias is still an input file. Only
             # the report's own pathname can be safely atomically replaced.
             alias_of_protected_path = any(
-                _matches_path(destination, candidate)
+                matches_protected(candidate)
                 and (
-                    destination.is_symlink()
-                    or (destination.parent.resolve() / destination.name) != candidate.resolve()
+                    destination_is_symlink
+                    or destination_parent_name != candidate_cache[candidate][0]
                 )
                 for candidate in protected_paths
             )
@@ -470,7 +486,7 @@ def render_report(
                 raise ValueError(f"refusing to overwrite protected input/state file: {destination}")
 
         destination.parent.mkdir(parents=True, exist_ok=True)
-        existing_mode = destination.stat().st_mode if destination.exists() else None
+        existing_mode = destination_stat.st_mode if destination_stat is not None else None
         temporary_path: Path | None = None
         try:
             with tempfile.NamedTemporaryFile("wb", dir=destination.parent, delete=False) as handle:

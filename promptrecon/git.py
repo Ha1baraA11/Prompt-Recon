@@ -397,6 +397,7 @@ def scan_staged(
     target_rel, _ = _resolve_target_scope(root, options)
     target_is_file = _validate_staged_target(root, options, target_rel)
     result = ScanResult()
+    scanned_paths: set[str] = set()
     paths: list[str] = []
     raw_diff = _git(
         root,
@@ -485,7 +486,8 @@ def scan_staged(
 
     def scan_staged_blob(index: int, _object_id: str, object_type: str, _size: int, raw: bytes) -> None:
         path = eligible_paths[index]
-        if path not in result.scanned_paths:
+        if path not in scanned_paths:
+            scanned_paths.add(path)
             result.scanned_paths.append(path)
         if object_type != "blob" or not is_scannable_bytes(raw, options.max_file_size):
             result.skipped_files += 1
@@ -518,6 +520,7 @@ def scan_history(
     target_rel, _ = _resolve_target_scope(root, options)
     target_is_file = _validate_history_target(root, options, target_rel, ref)
     result = ScanResult()
+    scanned_paths: set[str] = set()
     non_ignored_paths: dict[str, list[str]] = {}
     ignored_paths: dict[str, list[str]] = {}
     seen_pairs: set[tuple[str, str]] = set()
@@ -600,9 +603,10 @@ def scan_history(
         if not matches:
             if known_non_ignored:
                 result.scanned_files += 1
-                result.scanned_paths.extend(
-                    path for path in known_non_ignored if path not in result.scanned_paths
-                )
+                for path in known_non_ignored:
+                    if path not in scanned_paths:
+                        scanned_paths.add(path)
+                        result.scanned_paths.append(path)
             else:
                 result.skipped_files += len(known_ignored)
             return
@@ -620,7 +624,8 @@ def scan_history(
             return
         result.scanned_files += 1
         for path in all_paths:
-            if path not in result.scanned_paths:
+            if path not in scanned_paths:
+                scanned_paths.add(path)
                 result.scanned_paths.append(path)
         for path in all_paths:
             commit = path_commits.get(path, first_commit)

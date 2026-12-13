@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.1.1 - 2026-12-13
+
+- Normalized UTF-8 BOM and LF/CRLF/CR line endings before scanning so line-anchored rules (including `env_secret`), allowlist comments, line numbers, and fingerprints stay consistent across platforms and scan sources.
+- Enforced strict input validation for explicit `--config` and scan `--baseline` paths (failing with exit code 2 when missing) and rejected custom `[[rule]]` IDs that collide with built-in rule IDs.
+- Hardened Python AST remediation to split strictly on Python physical line terminators (`\r\n`, `\n`, `\r`), verify pre/post-patch AST semantics (using `ast.parse` for Python 3.15 compatibility), and refuse `--apply` on symlinks, multi-hardlink files, or changed file identities.
+- Improved Git staged and history scan consistency: handled staged file typechanges (`T`), skipped staged symlinks/submodules, surfaced staged blob read errors, read implicit `.promptrecon.toml`/`.gitignore`/`.promptignore` from the Git index in `--staged` mode, and supported scanning deleted/renamed historical or index-only target paths without requiring the file in the worktree.
+- Resolved `baseline_owner_root()` via the nearest existing ancestor directory (blocking cross-project writes even into nonexistent nested subdirectories) and added Baseline v2 optional `config_fingerprint` plus `unverified_files` tracking so config changes, legacy baselines lacking a config fingerprint, or oversized unverified text files safely block `prune`, preserve entries on `update`, and report conservative `unverified` counts in `audit`.
+- Optimized ordered `scanned_paths` deduplication to O(1) per path in worktree/staged/history scanners, cached destination resolution/metadata checks in `reporters.py`, and added deterministic regression tests for 1,000-file scans and high-density matches.
+
 ## 1.1.0 - 2026-12-13
 
 - Hardened scan reliability with target validation, clearer incomplete-scan errors, single-file scanning, and atomic baseline/config/remediation writes. Corrected baseline update semantics and added baseline audit, diff, and prune operations.

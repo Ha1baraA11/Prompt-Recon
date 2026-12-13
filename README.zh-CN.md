@@ -116,7 +116,7 @@ promptrecon baseline diff .
 
 Baseline v2 会记录扫描范围，并兼容读取没有范围元数据的 v1 文件。`prune` 需要完整工作树扫描；子目录、暂存区、历史或单文件等部分范围扫描都会被拒绝。部分范围的 `update` 会保留范围外条目；`audit` 会将其标记为 `out_of_scope`，而不会误报为新增命中。
 
-默认文件是 `.promptrecon.baseline.json`；可用 `--baseline path/to/baseline.json` 指定其他路径。Baseline 命令也可以通过 `--staged` 或 `--history --ref main` 扫描暂存内容或 Git 历史。
+默认文件是 `.promptrecon.baseline.json`；可用 `--baseline path/to/baseline.json` 指定其他路径。显式指定的配置或 baseline 文件必须存在且有效；路径缺失会作为输入错误报告，不会静默回退到默认值。Baseline v2 还会记录有效配置和 ignore 文件的指纹。如果该指纹缺失或不匹配，或者存在无法验证的超大文件，`prune` 会被阻止。Baseline 命令也可以通过 `--staged` 或 `--history --ref main` 扫描暂存内容或 Git 历史。暂存扫描未指定 `--config` 时，会从 Git 索引读取 `.promptrecon.toml`、`.gitignore` 和 `.promptignore`，未暂存的文件改动不会影响暂存扫描结果。
 
 ## 配置
 
@@ -157,7 +157,7 @@ confidence = 0.9
 
 ## 安全修复 Python 代码
 
-`promptrecon patch` 默认只预览建议变更，不会写入文件。它只处理值为字符串字面量的单行 Python 赋值。请先检查差异，再决定是否添加 `--apply`：
+`promptrecon patch` 默认只预览建议变更，不会写入文件。它只处理值为字符串字面量的单行 Python 赋值。应用补丁时会拒绝符号链接和硬链接目标。请先检查差异，再决定是否添加 `--apply`：
 
 ```bash
 promptrecon patch settings.py --line 12 --env-var SERVICE_TOKEN

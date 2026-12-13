@@ -116,7 +116,7 @@ promptrecon baseline diff .
 
 Baseline v2 records the scan scope and remains compatible with v1 baselines, which are loaded without scope metadata. `prune` requires a full worktree scan and is refused for subdirectory, staged, history, or single-file scopes. Partial-scope `update` preserves entries outside the scanned scope, and `audit` identifies them as `out_of_scope` rather than reporting them as new findings.
 
-The default path is `.promptrecon.baseline.json`; select another with `--baseline path/to/baseline.json`. Baseline commands can also scan staged content or Git history using `--staged` or `--history --ref main`.
+The default path is `.promptrecon.baseline.json`; select another with `--baseline path/to/baseline.json`. An explicitly selected config or baseline must exist and validate; a missing path is an input error rather than a request to use defaults. Baseline v2 also records a fingerprint of the effective config and ignore-file inputs. `prune` is blocked when that fingerprint is missing or differs, or when oversized files could not be verified. Baseline commands can also scan staged content or Git history using `--staged` or `--history --ref main`. For staged scans without `--config`, `.promptrecon.toml`, `.gitignore`, and `.promptignore` are read from the Git index, so unstaged edits to those files do not affect staged scan results.
 
 ## Configuration
 
@@ -157,7 +157,7 @@ The 34 built-in offline rules cover AI providers, Git hosting, cloud and infrast
 
 ## Safe Python remediation
 
-`promptrecon patch` previews a proposed change and does not write by default. It handles only a single-line Python assignment whose value is a string literal. Review the diff before adding `--apply`:
+`promptrecon patch` previews a proposed change and does not write by default. It handles only a single-line Python assignment whose value is a string literal. Applying a patch refuses symlink and hardlink targets. Review the diff before adding `--apply`:
 
 ```bash
 promptrecon patch settings.py --line 12 --env-var SERVICE_TOKEN

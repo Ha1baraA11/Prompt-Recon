@@ -216,9 +216,11 @@ def scan_worktree(options: ScanOptions, rules: Iterable[Rule], ignore_spec: path
     except ValueError as exc:
         raise ValueError(f"scan target is outside project root: {target}") from exc
     result = ScanResult()
+    scanned_paths: set[str] = set()
 
     def scan_path(file_path: Path, relative: str, *, explicit: bool = False) -> None:
-        if relative not in result.scanned_paths:
+        if relative not in scanned_paths:
+            scanned_paths.add(relative)
             result.scanned_paths.append(relative)
         if not explicit and ignore_spec.match_file(relative):
             result.skipped_files += 1
