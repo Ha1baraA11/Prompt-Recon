@@ -14,6 +14,7 @@ import pytest
 import promptrecon.git as git_scanning
 from promptrecon import cli
 from promptrecon.baseline import Baseline
+from promptrecon.context import baseline_owner_root, resolve_scan_context
 from promptrecon.core import scan_worktree
 from promptrecon.models import Rule, ScanOptions, Severity
 
@@ -389,6 +390,193 @@ def test_staged_disables_git_configuration_and_external_diff(tmp_path: Path, mon
     assert diff_command.startswith("diff --cached ")
     assert "--no-ext-diff" in diff_command
     assert "--no-textconv" in diff_command
+
+
+def test_staged_typechanges_scan_regular_and_skip_links_and_submodules(tmp_path: Path):
+    root = _repo(tmp_path)
+    (root / "change.py").write_text("clean\n", encoding="utf-8", newline="\n")
+    _commit(root, "initial regular file")
+    # Construct a symlink index entry directly so this works without symlink
+    # privileges on Windows.
+    payload = b"target"
+    link_oid = _REAL_RUN(
+        ["git", "hash-object", "-w", "--stdin"], cwd=root, input=payload, capture_output=True, check=True,
+        env={**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull},
+    ).stdout.decode().strip()
+    _git(root, "update-index", "--add", "--cacheinfo", f"120000,{link_oid},change.py")
+    _git(root, "commit", "-qm", "record symlink mode")
+    (root / "change.py").write_text(f"payload: {_secret()}\n", encoding="utf-8", newline="\n")
+    _git(root, "add", "change.py")
+    raw_entries = _git(root, "diff", "--cached", "--raw", "-z").split(b"\0")
+    assert any(entry.endswith(b" T") for entry in raw_entries)
+    typechange = git_scanning.scan_staged(root, _options(root), _rules(), _ignore())
+    assert [finding.path for finding in typechange.findings] == ["change.py"]
+
+    # A regular file replaced by a staged symlink is intentionally skipped.
+    _git(root, "commit", "-qm", "record regular mode")
+    link_oid = _REAL_RUN(
+        ["git", "hash-object", "-w", "--stdin"], cwd=root, input=payload, capture_output=True, check=True,
+        env={**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull},
+    ).stdout.decode().strip()
+    _git(root, "update-index", "--add", "--cacheinfo", f"120000,{link_oid},change.py")
+    raw_entries = _git(root, "diff", "--cached", "--raw", "-z").split(b"\0")
+    assert any(entry.endswith(b" T") for entry in raw_entries)
+    result = git_scanning.scan_staged(root, _options(root), _rules(), _ignore())
+    assert result.findings == []
+    assert result.errors == []
+    assert result.skipped_files == 1
+
+    commit_oid = _git(root, "rev-parse", "HEAD").decode().strip()
+    _git(root, "update-index", "--add", "--cacheinfo", f"160000,{commit_oid},change.py")
+    result = git_scanning.scan_staged(root, _options(root), _rules(), _ignore())
+    assert result.findings == []
+    assert result.errors == []
+    assert result.skipped_files == 1
+
+
+def test_read_staged_blob_requires_regular_stage_zero_entry(tmp_path: Path):
+    root = _repo(tmp_path)
+    target = root / "config.txt"
+    target.write_text("stage zero\n", encoding="utf-8", newline="\n")
+    _git(root, "add", "config.txt")
+    assert git_scanning.read_staged_blob(root, "config.txt") == b"stage zero\n"
+
+    link_oid = _REAL_RUN(
+        ["git", "hash-object", "-w", "--stdin"], cwd=root, input=b"target", capture_output=True, check=True,
+        env={**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull},
+    ).stdout.decode().strip()
+    _git(root, "update-index", "--add", "--cacheinfo", f"120000,{link_oid},config.txt")
+    assert git_scanning.read_staged_blob(root, "config.txt") is None
+
+    regular_oid = _REAL_RUN(
+        ["git", "hash-object", "-w", "--stdin"], cwd=root, input=b"conflict", capture_output=True, check=True,
+        env={**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull},
+    ).stdout.decode().strip()
+    _git(root, "update-index", "--force-remove", "config.txt")
+    index_info = "".join(f"100644 {regular_oid} {stage}\tconfig.txt\n" for stage in (1, 2, 3))
+    _REAL_RUN(
+        ["git", "update-index", "--index-info"], cwd=root, input=index_info.encode(), capture_output=True,
+        check=True, env={**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull},
+    )
+    assert git_scanning.read_staged_blob(root, "config.txt") is None
+
+
+def test_staged_blob_metadata_failures_are_reported(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    root = _repo(tmp_path)
+    (root / "staged.txt").write_text("ordinary staged content\n", encoding="utf-8", newline="\n")
+    _git(root, "add", "staged.txt")
+    metadata_cases = (
+        (b"", "missing cat-file metadata"),
+        (b"blob", "invalid cat-file metadata"),
+        (b"tree 1\n", "expected blob"),
+        (b"blob invalid\n", "invalid object size"),
+        (b"blob missing\n", "object is missing"),
+        (b"missing\n", "invalid cat-file metadata"),
+    )
+    for metadata, message in metadata_cases:
+        monkeypatch.setattr(git_scanning, "_git_with_input", lambda *_args, _metadata=metadata: _metadata)
+        result = git_scanning.scan_staged(root, _options(root), _rules(), _ignore())
+        assert result.errors
+        assert message in result.errors[0]
+
+
+def test_staged_blob_batch_check_failure_is_reported(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    root = _repo(tmp_path)
+    (root / "staged.txt").write_text("ordinary staged content\n", encoding="utf-8", newline="\n")
+    _git(root, "add", "staged.txt")
+
+    def fail_batch(*_args: Any, **_kwargs: Any) -> bytes:
+        raise git_scanning.GitError("batch check failed")
+
+    monkeypatch.setattr(git_scanning, "_git_with_input", fail_batch)
+    result = git_scanning.scan_staged(root, _options(root), _rules(), _ignore())
+    assert result.errors == ["cannot read staged blob for staged.txt: batch check failed"]
+
+
+def test_staged_raw_diff_parse_errors_are_reported(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    root = _repo(tmp_path)
+    (root / "staged.txt").write_text("ordinary staged content\n", encoding="utf-8", newline="\n")
+    _git(root, "add", "staged.txt")
+    original_git = git_scanning._git
+
+    def malformed_diff(repo: Path, *args: str) -> bytes:
+        if args and args[0] == "diff":
+            return b"not raw metadata\0"
+        return original_git(repo, *args)
+
+    monkeypatch.setattr(git_scanning, "_git", malformed_diff)
+    result = git_scanning.scan_staged(root, _options(root), _rules(), _ignore())
+    assert result.errors == ["could not parse staged Git diff metadata"]
+
+
+def test_context_resolves_nested_missing_targets_and_non_git_fallbacks(tmp_path: Path):
+    root = _repo(tmp_path)
+    nested = root / "nested"
+    nested.mkdir()
+    context = resolve_scan_context(nested / "deeper" / "missing.py", staged=True)
+    assert context.project_root == root.resolve()
+    assert context.relative_target == "nested/deeper/missing.py"
+
+    outside = tmp_path / "outside" / "missing.py"
+    with pytest.raises(ValueError, match="does not exist"):
+        resolve_scan_context(outside, history=True)
+    ordinary_missing = tmp_path / "ordinary-missing.py"
+    with pytest.raises(ValueError, match="does not exist"):
+        resolve_scan_context(ordinary_missing)
+
+    standalone = tmp_path / ".promptrecon.baseline.json"
+    standalone.write_text("{}\n", encoding="utf-8", newline="\n")
+    assert baseline_owner_root(standalone) == tmp_path.resolve()
+
+def test_staged_missing_object_is_reported_as_error_and_cli_exits_two(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    root = _repo(tmp_path)
+    (root / "staged.py").write_text(f"payload: {_secret()}\n", encoding="utf-8", newline="\n")
+    _git(root, "add", "staged.py")
+    object_id = _git(root, "ls-files", "-s", "--", "staged.py").decode().split()[1]
+    object_path = root / ".git" / "objects" / object_id[:2] / object_id[2:]
+    object_path.unlink()
+
+    result = git_scanning.scan_staged(root, _options(root), _rules(), _ignore())
+
+    assert result.errors
+    assert "staged.py" in result.errors[0]
+    monkeypatch.chdir(root)
+    with pytest.raises(SystemExit) as raised:
+        cli.main(["scan", "--staged", "--format", "json", "--output", "-"])
+    assert raised.value.code == 2
+    captured = capsys.readouterr()
+    assert "staged.py" in captured.out + captured.err
+
+
+def test_staged_and_history_accept_missing_index_or_historical_targets(tmp_path: Path):
+    root = _repo(tmp_path)
+    (root / "old.py").write_text(f"payload: {_secret()}\n", encoding="utf-8", newline="\n")
+    _commit(root, "add historical file")
+    _git(root, "mv", "old.py", "renamed.py")
+    _commit(root, "rename historical file")
+    (root / "staged.py").write_text(f"payload: {_secret()}\n", encoding="utf-8", newline="\n")
+    _git(root, "add", "staged.py")
+    (root / "staged.py").unlink()
+
+    staged = git_scanning.scan_staged(root, _options(root / "staged.py"), _rules(), _ignore())
+    historical_all = git_scanning.scan_history(root, _options(root / "old.py"), _rules(), _ignore())
+    historical_head = git_scanning.scan_history(
+        root, _options(root / "old.py"), _rules(), _ignore(), ref="HEAD"
+    )
+    assert [finding.path for finding in staged.findings] == ["staged.py"]
+    assert [finding.path for finding in historical_all.findings] == ["old.py"]
+    assert [finding.path for finding in historical_head.findings] == ["old.py"]
+
+    with pytest.raises(ValueError, match="does not exist"):
+        git_scanning.scan_staged(root, _options(root / "never.py"), _rules(), _ignore())
+    with pytest.raises(ValueError, match="does not exist"):
+        git_scanning.scan_history(root, _options(root / "never.py"), _rules(), _ignore())
+    with pytest.raises(ValueError, match="does not exist"):
+        git_scanning.scan_history(root, _options(root / "never.py"), _rules(), _ignore(), ref="HEAD")
+    with pytest.raises(ValueError, match="invalid history ref"):
+        git_scanning.scan_history(root, _options(root / "never.py"), _rules(), _ignore(), ref="missing-ref")
 
 
 def test_staged_subdirectory_and_single_file_targets_are_scoped(tmp_path: Path):

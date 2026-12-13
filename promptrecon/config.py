@@ -82,9 +82,17 @@ def load_config(path: Path | None, *, require_exists: bool = False) -> Config:
             raise ValueError(f"config does not exist: {path}")
         return Config()
     try:
-        raw = tomllib.loads(path.read_text(encoding="utf-8"))
-    except (OSError, tomllib.TOMLDecodeError) as exc:
+        return load_config_bytes(path.read_bytes(), str(path))
+    except OSError as exc:
         raise ValueError(f"invalid config {path}: {exc}") from exc
+
+
+def load_config_bytes(data: bytes, source: str = "<config>") -> Config:
+    """Parse and validate TOML configuration bytes from any trusted source."""
+    try:
+        raw = tomllib.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        raise ValueError(f"invalid config {source}: {exc}") from exc
     scan = raw.get("scan", {})
     if not isinstance(scan, dict):
         raise ValueError("[scan] must be a table")

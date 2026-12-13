@@ -185,12 +185,22 @@ def is_scannable_bytes(raw: bytes, max_file_size: int) -> bool:
     return len(raw) <= max_file_size and b"\0" not in raw[:4096]
 
 
-def build_ignore_spec(root: Path, patterns: Iterable[str]) -> pathspec.PathSpec:
+def build_ignore_spec(
+    root: Path,
+    patterns: Iterable[str],
+    *,
+    ignore_file_texts: dict[str, str] | None = None,
+) -> pathspec.PathSpec:
     combined = list(DEFAULT_IGNORES) + list(patterns)
     for filename in (".gitignore", ".promptignore"):
-        candidate = root / filename
-        if candidate.is_file():
-            combined.extend(candidate.read_text(encoding="utf-8", errors="replace").splitlines())
+        if ignore_file_texts is not None:
+            text = ignore_file_texts.get(filename)
+            if text is not None:
+                combined.extend(text.splitlines())
+        else:
+            candidate = root / filename
+            if candidate.is_file():
+                combined.extend(candidate.read_text(encoding="utf-8", errors="replace").splitlines())
     return pathspec.GitIgnoreSpec.from_lines(combined)
 
 

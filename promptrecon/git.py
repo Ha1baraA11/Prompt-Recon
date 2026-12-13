@@ -294,6 +294,98 @@ def repo_root(root: Path) -> Path:
     return Path(_git(root, "rev-parse", "--show-toplevel").decode().strip())
 
 
+def read_staged_blob(root: Path, path: str) -> bytes | None:
+    """Read a regular blob at a path from the current Git index."""
+    listing = _git(root, "ls-files", "--stage", "-z", "--", path)
+    regular_stage_zero = False
+    for entry in listing.split(b"\0"):
+        if not entry:
+            continue
+        header, separator, encoded_path = entry.partition(b"\t")
+        fields = header.split()
+        if not separator or encoded_path.decode("utf-8", errors="surrogateescape") != path:
+            continue
+        if len(fields) == 3 and fields[0] in (b"100644", b"100755") and fields[2] == b"0":
+            regular_stage_zero = True
+            break
+    if not regular_stage_zero:
+        return None
+    return _git(root, "cat-file", "blob", f":{path}")
+
+
+def staged_ignore_file_texts(root: Path) -> dict[str, str]:
+    """Read ignore files from the index, omitting files absent from it."""
+    texts: dict[str, str] = {}
+    for name in (".gitignore", ".promptignore"):
+        raw = read_staged_blob(root, name)
+        if raw is not None:
+            texts[name] = raw.decode("utf-8", errors="replace")
+    return texts
+
+
+def _staged_target_is_file(root: Path, target_rel: str | None) -> bool:
+    if target_rel is None:
+        return False
+    listing = _git(root, "ls-files", "--stage", "-z", "--", target_rel)
+    return any(
+        entry.partition(b"\t")[2].decode("utf-8", errors="surrogateescape") == target_rel
+        for entry in listing.split(b"\0") if entry
+    )
+
+
+def _validate_staged_target(root: Path, options: ScanOptions, target_rel: str | None) -> bool:
+    target = options.root.resolve()
+    if target.exists():
+        return target.is_file()
+    if target_rel is None:
+        raise ValueError(f"scan target does not exist: {target}")
+    exact_file = _staged_target_is_file(root, target_rel)
+    if exact_file:
+        return True
+    prefix = target_rel.rstrip("/") + "/"
+    listing = _git(root, "ls-files", "-z", "--", target_rel)
+    if any(
+        path.decode("utf-8", errors="surrogateescape").startswith(prefix)
+        for path in listing.split(b"\0") if path
+    ):
+        return False
+    raise ValueError(f"scan target does not exist: {target}")
+
+
+def _validate_history_target(root: Path, options: ScanOptions, target_rel: str | None, ref: str) -> bool:
+    target = options.root.resolve()
+    if target.exists():
+        return target.is_file()
+    if target_rel is None:
+        raise ValueError(f"scan target does not exist: {target}")
+    # --name-only examines every relevant commit in the selected ref history;
+    # unlike ls-tree, git log accepts --all as a revision-set selector.
+    revision_args = ["--all"] if ref == "--all" else [ref]
+    args = ["log", *revision_args, "--format=", "--name-only", "-z", "--", target_rel]
+    try:
+        names = _git(root, *args).split(b"\0")
+    except GitError as exc:
+        raise ValueError(f"invalid history ref {ref}: {exc}") from exc
+    decoded_names = [name.decode("utf-8", errors="surrogateescape") for name in names if name]
+    exact = target_rel in decoded_names
+    descendants = any(name.startswith(target_rel.rstrip("/") + "/") for name in decoded_names)
+    if not exact and not descendants:
+        # A rename may hide the old path from path-limited log output. --follow
+        # recovers its earlier filename; use it only after the directory-aware
+        # query found no matching path.
+        follow_args = ["log", *revision_args, "--follow", "--format=", "--name-only", "-z", "--", target_rel]
+        try:
+            names = _git(root, *follow_args).split(b"\0")
+        except GitError as exc:
+            raise ValueError(f"invalid history ref {ref}: {exc}") from exc
+        decoded_names = [name.decode("utf-8", errors="surrogateescape") for name in names if name]
+        exact = target_rel in decoded_names
+        descendants = any(name.startswith(target_rel.rstrip("/") + "/") for name in decoded_names)
+    if not exact and not descendants:
+        raise ValueError(f"scan target does not exist in {ref} history: {target}")
+    return exact and not descendants
+
+
 def scan_staged(
     root: Path,
     options: ScanOptions,
@@ -302,23 +394,46 @@ def scan_staged(
     baseline: Baseline | None = None,
 ) -> ScanResult:
     root = repo_root(root)
-    target_rel, target_is_file = _resolve_target_scope(root, options)
+    target_rel, _ = _resolve_target_scope(root, options)
+    target_is_file = _validate_staged_target(root, options, target_rel)
     result = ScanResult()
     paths: list[str] = []
-    for encoded_path in _git(
+    raw_diff = _git(
         root,
         "diff",
         "--cached",
-        "--name-only",
-        "--diff-filter=ACMR",
+        "--raw",
+        "--diff-filter=ACMRT",
         "-z",
         "--no-ext-diff",
         "--no-textconv",
-    ).split(b"\0"):
-        if not encoded_path:
+    )
+    raw_fields = raw_diff.split(b"\0")
+    cursor = 0
+    while cursor < len(raw_fields):
+        metadata = raw_fields[cursor]
+        cursor += 1
+        if not metadata:
             continue
-        path = encoded_path.decode("utf-8", errors="surrogateescape")
+        parts = metadata.split()
+        if len(parts) < 5 or not parts[0].startswith(b":"):
+            result.errors.append("could not parse staged Git diff metadata")
+            continue
+        _old_mode, new_mode, _old_oid, _new_oid, status = parts[:5]
+        path_count = 2 if status[:1] in (b"R", b"C") else 1
+        entry_paths = raw_fields[cursor : cursor + path_count]
+        cursor += path_count
+        if len(entry_paths) != path_count or not entry_paths[-1]:
+            result.errors.append("could not parse staged Git diff paths")
+            continue
+        path = entry_paths[-1].decode("utf-8", errors="surrogateescape")
         if not _path_in_scope(path, target_rel, target_is_file):
+            continue
+        # Git links and submodules are not regular files and have no blob
+        # payload suitable for secret scanning. Typechanges into regular files
+        # remain eligible.
+        if new_mode in (b"120000", b"160000"):
+            result.skipped_files += 1
             continue
         if not target_is_file and ignore_spec.match_file(path):
             result.skipped_files += 1
@@ -329,30 +444,37 @@ def scan_staged(
         return result
 
     specs = [f":{path}" for path in paths]
-    metadata = _git_with_input(
-        root,
-        b"".join(spec.encode("utf-8", errors="surrogateescape") + b"\n" for spec in specs),
-        "cat-file",
-        "--batch-check=%(objecttype) %(objectsize)",
-    ).splitlines()
+    try:
+        metadata_lines = _git_with_input(
+            root,
+            b"".join(spec.encode("utf-8", errors="surrogateescape") + b"\n" for spec in specs),
+            "cat-file",
+            "--batch-check=%(objecttype) %(objectsize)",
+        ).splitlines()
+    except GitError as exc:
+        result.errors.extend(f"cannot read staged blob for {path}: {exc}" for path in paths)
+        return result
     eligible_specs: list[str] = []
     eligible_paths: list[str] = []
     for index, path in enumerate(paths):
-        if index >= len(metadata):
-            result.skipped_files += 1
+        if index >= len(metadata_lines):
+            result.errors.append(f"cannot read staged blob for {path}: missing cat-file metadata")
             continue
-        fields = metadata[index].decode("ascii", errors="replace").split()
-        if len(fields) != 2:
-            result.skipped_files += 1
+        metadata_fields = metadata_lines[index].decode("ascii", errors="replace").split()
+        if len(metadata_fields) == 2 and metadata_fields[1] == "missing":
+            result.errors.append(f"cannot read staged blob for {path}: object is missing")
             continue
-        object_type, size_text = fields
+        if len(metadata_fields) != 2:
+            result.errors.append(f"cannot read staged blob for {path}: invalid cat-file metadata")
+            continue
+        object_type, size_text = metadata_fields
         if object_type != "blob":
-            result.skipped_files += 1
+            result.errors.append(f"cannot read staged blob for {path}: expected blob, got {object_type}")
             continue
         try:
             object_size = int(size_text)
         except ValueError:
-            result.skipped_files += 1
+            result.errors.append(f"cannot read staged blob for {path}: invalid object size")
             continue
         if object_size > options.max_file_size:
             result.skipped_files += 1
@@ -375,7 +497,10 @@ def scan_staged(
                 result.findings.append(finding)
 
     if eligible_specs:
-        _stream_cat_file(root, eligible_specs, scan_staged_blob)
+        try:
+            _stream_cat_file(root, eligible_specs, scan_staged_blob)
+        except GitError as exc:
+            result.errors.append(f"cannot read staged blob batch: {exc}")
     return result
 
 
@@ -389,7 +514,8 @@ def scan_history(
 ) -> ScanResult:
     """Scan reachable blobs and resolve introducing commits only for hits."""
     root = repo_root(root)
-    target_rel, target_is_file = _resolve_target_scope(root, options)
+    target_rel, _ = _resolve_target_scope(root, options)
+    target_is_file = _validate_history_target(root, options, target_rel, ref)
     result = ScanResult()
     non_ignored_paths: dict[str, list[str]] = {}
     ignored_paths: dict[str, list[str]] = {}

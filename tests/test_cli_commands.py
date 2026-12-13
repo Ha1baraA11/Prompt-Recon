@@ -88,6 +88,74 @@ def test_scan_rejects_missing_explicit_baseline(tmp_path: Path):
     assert f"baseline does not exist: {missing}" in result.stderr
 
 
+def test_staged_scan_uses_index_config_and_ignore_files(tmp_path: Path):
+    repository = tmp_path / "index config repo"
+    _init_git_repo(repository)
+    environment = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull}
+
+    def git(*arguments: str) -> None:
+        subprocess.run(["git", *arguments], cwd=repository, env=environment, check=True, capture_output=True)
+
+    subprocess.run(["git", "config", "user.name", "Prompt Recon Test"], cwd=repository, env=environment, check=True)
+    subprocess.run(["git", "config", "user.email", "promptrecon@example.invalid"], cwd=repository, env=environment, check=True)
+    (repository / ".promptrecon.toml").write_text(
+        '[[rule]]\nid = "index_marker"\ndescription = "Index marker"\n'
+        'pattern = "INDEXONLY-[A-Z]{8}"\nseverity = "high"\n',
+        encoding="utf-8", newline="\n",
+    )
+    (repository / ".promptignore").write_text("ignored_prompt.txt\n", encoding="utf-8", newline="\n")
+    (repository / ".gitignore").write_text("ignored_git.txt\n", encoding="utf-8", newline="\n")
+    (repository / "target.txt").write_text("INDEXONLY-ABCDEFGH\n", encoding="utf-8", newline="\n")
+    (repository / "ignored_prompt.txt").write_text("INDEXONLY-IJKLMNOP\n", encoding="utf-8", newline="\n")
+    (repository / "ignored_git.txt").write_text("INDEXONLY-QRSTUVWX\n", encoding="utf-8", newline="\n")
+    git("add", "-f", ".promptrecon.toml", ".promptignore", ".gitignore", "target.txt", "ignored_prompt.txt", "ignored_git.txt")
+    # All of these unstaged edits would change the result if the worktree were read.
+    (repository / ".promptrecon.toml").write_text(
+        '[[rule]]\nid = "worktree_marker"\ndescription = "Worktree marker"\n'
+        'pattern = "WORKTREE-[A-Z]{8}"\nseverity = "high"\n',
+        encoding="utf-8", newline="\n",
+    )
+    (repository / ".promptignore").write_text("", encoding="utf-8", newline="\n")
+    (repository / ".gitignore").write_text("", encoding="utf-8", newline="\n")
+
+    result = _run("scan", "--staged", "--format", "json", "--output", "-", cwd=repository)
+
+    assert result.returncode == 1
+    payload = json.loads(result.stdout)
+    assert [(item["rule_id"], item["path"]) for item in payload["findings"]] == [("index_marker", "target.txt")]
+
+
+def test_staged_scan_ignores_unstaged_only_config_and_missing_targets_return_two(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", os.devnull)
+    repository = tmp_path / "missing staged config"
+    _init_git_repo(repository)
+    (repository / "only.txt").write_text("UNCONFIGURED-MARKER\n", encoding="utf-8", newline="\n")
+    subprocess.run(["git", "config", "user.name", "Prompt Recon Test"], cwd=repository, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "promptrecon@example.invalid"], cwd=repository, check=True, capture_output=True)
+    subprocess.run(["git", "add", "only.txt"], cwd=repository, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-qm", "initial"], cwd=repository, check=True, capture_output=True)
+    (repository / "staged.txt").write_text("UNCONFIGURED-STAGED\n", encoding="utf-8", newline="\n")
+    subprocess.run(["git", "add", "staged.txt"], cwd=repository, check=True, capture_output=True)
+    (repository / ".promptrecon.toml").write_text(
+        '[[rule]]\nid = "worktree_only"\ndescription = "Unstaged config"\n'
+        'pattern = "UNCONFIGURED-[A-Z]{6}"\nseverity = "high"\n',
+        encoding="utf-8", newline="\n",
+    )
+    scan = _run("scan", "--staged", "--format", "json", "--output", "-", cwd=repository)
+    assert scan.returncode == 0
+    assert json.loads(scan.stdout)["findings"] == []
+
+    staged_missing = _run("scan", "--staged", "missing.txt", cwd=repository)
+    history_missing = _run("scan", "--history", "missing.txt", cwd=repository)
+    history_missing_head = _run("scan", "--history", "missing.txt", "--ref", "HEAD", cwd=repository)
+    assert staged_missing.returncode == 2
+    assert history_missing.returncode == 2
+    assert history_missing_head.returncode == 2
+
+
 @pytest.mark.parametrize(
     "arguments",
     [
@@ -395,6 +463,7 @@ def test_shared_hook_uses_active_worktree_config_and_index_with_spaces(
         encoding="utf-8",
         newline="\n",
     )
+    git(linked, "add", ".promptrecon.toml")
 
     monkeypatch.chdir(repository)
     with pytest.raises(SystemExit) as install_result:

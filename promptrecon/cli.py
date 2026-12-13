@@ -18,10 +18,18 @@ from rich.table import Table
 
 from . import __version__
 from .baseline import BaselineScope, compare_baseline, load_baseline, write_baseline, write_baseline_entries
-from .config import Config, load_config
+from .config import Config, load_config, load_config_bytes
 from .context import ScanContext, baseline_owner_root, resolve_scan_context
 from .core import build_ignore_spec, scan_worktree
-from .git import GitError, pre_commit_hook_path, repo_root, scan_history, scan_staged
+from .git import (
+    GitError,
+    pre_commit_hook_path,
+    read_staged_blob,
+    repo_root,
+    scan_history,
+    scan_staged,
+    staged_ignore_file_texts,
+)
 from .models import Rule, ScanOptions, ScanResult, Severity
 from .remediation import apply_python_patch, plan_python_patch
 from .reporters import render_report
@@ -49,11 +57,20 @@ def _scan_with_rules(args: argparse.Namespace, *, use_baseline: bool = True) -> 
         )
         args._scan_context = context
     config_path = context.config_path
-    config = load_config(config_path, require_exists=bool(getattr(args, "config", None)))
+    if args.staged and not getattr(args, "config", None):
+        staged_config = read_staged_blob(context.project_root, ".promptrecon.toml")
+        config = load_config_bytes(staged_config, "index:.promptrecon.toml") if staged_config is not None else Config()
+    else:
+        config = load_config(config_path, require_exists=bool(getattr(args, "config", None)))
     baseline = load_baseline(Path(args.baseline), require_exists=True) if use_baseline and args.baseline else None
     options = ScanOptions(root=context.target, max_file_size=config.max_file_size, source=context.source, project_root=context.project_root)
     rules = _rules(config, args.rules_dir)
-    ignore_spec = build_ignore_spec(context.project_root, list(config.excludes))
+    ignore_texts = staged_ignore_file_texts(context.project_root) if args.staged else None
+    ignore_spec = build_ignore_spec(
+        context.project_root,
+        list(config.excludes),
+        ignore_file_texts=ignore_texts,
+    )
     git_root = context.project_root
     if args.staged:
         result = scan_staged(git_root, options, rules, ignore_spec, baseline)

@@ -31,10 +31,20 @@ def resolve_scan_context(
     ref: str | None = None,
 ) -> ScanContext:
     """Resolve a target against its Git root or nearest Prompt-Recon project marker."""
-    resolved_target = Path(target).resolve()
-    if not resolved_target.exists() or not (resolved_target.is_file() or resolved_target.is_dir()):
+    requested = Path(target)
+    resolved_target = requested.resolve()
+    exists = resolved_target.exists() and (resolved_target.is_file() or resolved_target.is_dir())
+    if not exists and not (staged or history):
         raise ValueError(f"scan target does not exist: {target}")
-    start_dir = resolved_target.parent if resolved_target.is_file() else resolved_target
+    if exists:
+        start_dir = resolved_target.parent if resolved_target.is_file() else resolved_target
+    else:
+        # Resolve the nearest existing ancestor first so symlinked temp roots
+        # (notably /var -> /private/var on macOS) match Git's canonical root.
+        ancestor = resolved_target
+        while not ancestor.exists() and ancestor.parent != ancestor:
+            ancestor = ancestor.parent
+        start_dir = ancestor.resolve()
 
     project_root: Path | None = None
     try:
@@ -50,9 +60,14 @@ def resolve_scan_context(
                 break
 
     if project_root is None:
+        if not exists:
+            raise ValueError(f"scan target does not exist: {target}")
         project_root = start_dir
 
-    relative_target = "." if resolved_target == project_root else resolved_target.relative_to(project_root).as_posix()
+    try:
+        relative_target = "." if resolved_target == project_root else resolved_target.relative_to(project_root).as_posix()
+    except ValueError as exc:
+        raise ValueError(f"scan target is outside project root: {target}") from exc
     source = "staged" if staged else "history" if history else "worktree"
     full_scope = source == "worktree" and resolved_target == project_root
     if staged:
