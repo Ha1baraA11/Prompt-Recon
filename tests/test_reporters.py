@@ -3,6 +3,7 @@ from __future__ import annotations
 import csv
 import io
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -11,6 +12,7 @@ import pytest
 from rich.console import Console
 
 from promptrecon import __version__
+from promptrecon import reporters as reporters_module
 from promptrecon.core import redact
 from promptrecon.models import Finding, Rule, ScanResult, Severity
 from promptrecon.reporters import (
@@ -279,3 +281,139 @@ def test_cli_json_stdout_and_missing_output(tmp_path: Path):
     assert raw_value not in stdout_report.stdout
     assert missing_output.returncode == 2
     assert "--output is required for json" in missing_output.stderr
+
+
+def test_cli_refuses_to_overwrite_single_file_scan_target(tmp_path: Path):
+    target, _ = _configured_scan_target(tmp_path)
+    source = target / "sample.py"
+    secret = target / "secret.py"
+    source.rename(secret)
+    before = secret.read_bytes()
+
+    result = _cli(str(secret), "--format", "jsonl", "--output", str(secret))
+
+    assert result.returncode == 2
+    assert "refusing to overwrite protected input/state file" in result.stderr
+    assert secret.read_bytes() == before
+
+
+def test_cli_refuses_symlink_report_alias_of_scan_target(tmp_path: Path):
+    target, _ = _configured_scan_target(tmp_path)
+    source = target / "sample.py"
+    alias = target / "alias.jsonl"
+    try:
+        alias.symlink_to(source)
+    except OSError as exc:
+        pytest.skip(f"symlinks are unavailable: {exc}")
+    before = source.read_bytes()
+
+    result = _cli(str(source), "--format", "jsonl", "--output", str(alias))
+
+    assert result.returncode == 2
+    assert "refusing to overwrite protected input/state file" in result.stderr
+    assert source.read_bytes() == before
+    assert alias.is_symlink()
+
+
+def test_cli_refuses_hardlink_report_alias_of_scan_target(tmp_path: Path):
+    target, _ = _configured_scan_target(tmp_path)
+    source = target / "sample.py"
+    alias = target / "alias.jsonl"
+    try:
+        os.link(source, alias)
+    except (NotImplementedError, OSError) as exc:
+        pytest.skip(f"hardlinks are unavailable: {exc}")
+    before = source.read_bytes()
+
+    result = _cli(str(source), "--format", "jsonl", "--output", str(alias))
+
+    assert result.returncode == 2
+    assert "refusing to overwrite protected input/state file" in result.stderr
+    assert source.read_bytes() == before
+
+
+def test_cli_protects_config_and_baseline_outputs(tmp_path: Path):
+    target, _ = _configured_scan_target(tmp_path)
+    config = target / ".promptrecon.toml"
+    config_before = config.read_bytes()
+    config_result = _cli(str(target), "--format", "json", "--output", str(config))
+
+    baseline = target / "custom-baseline.json"
+    baseline.write_text('{"version": 1, "entries": []}\n', encoding="utf-8")
+    baseline_before = baseline.read_bytes()
+    baseline_result = _cli(
+        str(target), "--format", "json", "--baseline", str(baseline), "--output", str(baseline)
+    )
+
+    assert config_result.returncode == 2
+    assert config.read_bytes() == config_before
+    assert baseline_result.returncode == 2
+    assert baseline.read_bytes() == baseline_before
+
+
+def test_cli_protects_git_metadata_and_finding_sources_inside_scan_directory(tmp_path: Path):
+    target, raw_value = _configured_scan_target(tmp_path)
+    subprocess.run(["git", "init", "-q"], cwd=target, check=True)
+    git_config = target / ".git" / "config"
+    git_config_before = git_config.read_bytes()
+    git_result = _cli(str(target), "--format", "json", "--output", str(git_config))
+
+    second_source = target / "second.py"
+    second_source.write_text(f'value = "{raw_value}"\n', encoding="utf-8")
+    second_before = second_source.read_bytes()
+    finding_result = _cli(str(target), "--format", "jsonl", "--output", str(second_source))
+
+    assert git_result.returncode == 2
+    assert git_config.read_bytes() == git_config_before
+    assert finding_result.returncode == 2
+    assert second_source.read_bytes() == second_before
+
+
+def test_cli_updates_existing_report_inside_scanned_directory(tmp_path: Path):
+    target, raw_value = _configured_scan_target(tmp_path)
+    report_path = target / "results.sarif"
+    report_path.write_text("previous report", encoding="utf-8")
+
+    first = _cli(str(target), "--format", "sarif", "--output", str(report_path))
+    first_payload = json.loads(report_path.read_text(encoding="utf-8"))
+    second_source = target / "second.py"
+    second_source.write_text(f'value = "{raw_value}"\n', encoding="utf-8")
+    second = _cli(str(target), "--format", "sarif", "--output", str(report_path))
+    second_payload = json.loads(report_path.read_text(encoding="utf-8"))
+
+    assert first.returncode == 1
+    assert first_payload["runs"][0]["results"]
+    assert second.returncode == 1
+    assert len(second_payload["runs"][0]["results"]) == 2
+
+
+def test_report_output_directory_is_rejected(tmp_path: Path):
+    destination = tmp_path / "directory"
+    destination.mkdir()
+
+    with pytest.raises(ValueError, match="report output path is a directory"):
+        render_report(ScanResult(), "json", str(destination))
+
+
+def test_atomic_report_write_preserves_mode_and_cleans_temp_after_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    destination = tmp_path / "report.json"
+    destination.write_text("old report", encoding="utf-8")
+    destination.chmod(0o640)
+    previous = destination.read_bytes()
+
+    def fail_replace(_source: object, _destination: object) -> None:
+        raise OSError("replace failed")
+
+    monkeypatch.setattr(reporters_module.os, "replace", fail_replace)
+    with pytest.raises(OSError, match="replace failed"):
+        render_report(ScanResult(), "json", str(destination))
+
+    assert destination.read_bytes() == previous
+    assert list(tmp_path.glob("tmp*")) == []
+
+    monkeypatch.undo()
+    render_report(ScanResult(), "json", str(destination))
+    if os.name != "nt":
+        assert destination.stat().st_mode & 0o777 == 0o640

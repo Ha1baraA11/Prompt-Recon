@@ -70,12 +70,28 @@ def test_compare_baseline_splits_active_stale_and_added():
     assert diff.added == frozenset({third.fingerprint})
 
 
-def _baseline_command(action: str, target: Path, baseline: Path) -> subprocess.CompletedProcess[str]:
+def _baseline_command(
+    action: str,
+    target: Path,
+    baseline: Path,
+    *options: str,
+    cwd: Path | None = None,
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        [sys.executable, "-m", "promptrecon", "baseline", action, str(target), "--baseline", str(baseline)],
+        [sys.executable, "-m", "promptrecon", "baseline", action, str(target), *options, "--baseline", str(baseline)],
         capture_output=True,
         text=True,
+        cwd=cwd,
     )
+
+
+def _init_baseline_test_repo(path: Path) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-q"], cwd=path, check=True)
+
+
+def _write_test_secret(path: Path, value: str = "sample-secret-value-1234") -> None:
+    path.write_text(f'api_key = "{value}"\n', encoding="utf-8")
 
 
 def test_baseline_create_update_audit_unchanged_target_keeps_fingerprint(tmp_path: Path):
@@ -242,6 +258,123 @@ def test_baseline_commands_do_not_write_after_incomplete_scan(
     assert result == 2
     assert "Prompt-Recon error: cannot read sample.py" in captured.err
     assert (baseline_path.read_bytes() if baseline_path.exists() else None) == before
+
+
+def test_baseline_prune_staged_refuses_without_changing_full_scope_baseline(tmp_path: Path):
+    repo = tmp_path / "repo"
+    _init_baseline_test_repo(repo)
+    _write_test_secret(repo / "first.py")
+    _write_test_secret(repo / "second.py", "another-secret-value-5678")
+
+    created = subprocess.run(
+        [sys.executable, "-m", "promptrecon", "baseline", "create", "."],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+    )
+    baseline = repo / ".promptrecon.baseline.json"
+    before = baseline.read_bytes()
+    pruned = subprocess.run(
+        [sys.executable, "-m", "promptrecon", "baseline", "prune", "--staged"],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+    )
+    audited = subprocess.run(
+        [sys.executable, "-m", "promptrecon", "baseline", "audit", "."],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+    )
+
+    assert created.returncode == 0
+    assert len(json.loads(before)["entries"]) == 2
+    assert pruned.returncode == 2
+    assert "partial scan scope (staged)" in pruned.stderr
+    assert baseline.read_bytes() == before
+    assert audited.returncode == 0
+    assert "active=2, stale=0, new=0" in audited.stdout
+
+
+def test_baseline_prune_refuses_single_file_and_history_scopes(tmp_path: Path):
+    target = tmp_path / "sample"
+    target.mkdir()
+    single_file = target / "single.py"
+    _write_test_secret(single_file)
+    baseline_path = tmp_path / "baseline.json"
+    assert _baseline_command("create", target, baseline_path).returncode == 0
+    before = baseline_path.read_bytes()
+
+    single_prune = _baseline_command("prune", single_file, baseline_path)
+    history_prune = _baseline_command("prune", target, baseline_path, "--history")
+
+    assert single_prune.returncode == 2
+    assert "partial scan scope (single-file)" in single_prune.stderr
+    assert baseline_path.read_bytes() == before
+    assert history_prune.returncode == 2
+    assert "partial scan scope (history)" in history_prune.stderr
+    assert baseline_path.read_bytes() == before
+
+
+@pytest.mark.parametrize("stage_new_finding", [False, True], ids=["empty-index", "new-staged-finding"])
+def test_baseline_update_staged_preserves_worktree_entries(
+    tmp_path: Path, stage_new_finding: bool
+):
+    repo = tmp_path / "repo"
+    _init_baseline_test_repo(repo)
+    _write_test_secret(repo / "worktree.py")
+    baseline_path = tmp_path / "baseline.json"
+    assert _baseline_command("create", repo, baseline_path, cwd=repo).returncode == 0
+    original_entries = set(json.loads(baseline_path.read_text(encoding="utf-8"))["entries"])
+
+    if stage_new_finding:
+        _write_test_secret(repo / "staged.py", "staged-secret-value-56789")
+        subprocess.run(["git", "add", "staged.py"], cwd=repo, check=True)
+
+    updated = _baseline_command("update", repo, baseline_path, "--staged", cwd=repo)
+    entries = set(json.loads(baseline_path.read_text(encoding="utf-8"))["entries"])
+
+    assert updated.returncode == 0
+    assert original_entries <= entries
+    assert "Updated baseline (staged scope)" in updated.stdout
+    assert "out_of_scope_preserved=1" in updated.stdout
+    assert len(entries) == len(original_entries) + int(stage_new_finding)
+    assert f"added={int(stage_new_finding)}" in updated.stdout
+
+
+def test_baseline_update_single_file_preserves_entries_from_other_files(tmp_path: Path):
+    target = tmp_path / "sample"
+    target.mkdir()
+    _write_test_secret(target / "other.py")
+    single_file = target / "single.py"
+    single_file.write_text("value = 1\n", encoding="utf-8")
+    baseline_path = tmp_path / "baseline.json"
+    assert _baseline_command("create", target, baseline_path).returncode == 0
+    original_entries = set(json.loads(baseline_path.read_text(encoding="utf-8"))["entries"])
+    _write_test_secret(single_file, "new-single-secret-value-5678")
+
+    updated = _baseline_command("update", single_file, baseline_path)
+    entries = set(json.loads(baseline_path.read_text(encoding="utf-8"))["entries"])
+
+    assert updated.returncode == 0
+    assert original_entries < entries
+    assert "Updated baseline (single-file scope)" in updated.stdout
+    assert "out_of_scope_preserved=1" in updated.stdout
+    assert "added=1" in updated.stdout
+
+
+def test_baseline_audit_staged_reports_out_of_scope_entries(tmp_path: Path):
+    repo = tmp_path / "repo"
+    _init_baseline_test_repo(repo)
+    _write_test_secret(repo / "worktree.py")
+    baseline_path = tmp_path / "baseline.json"
+    assert _baseline_command("create", repo, baseline_path, cwd=repo).returncode == 0
+
+    audited = _baseline_command("audit", repo, baseline_path, "--staged", cwd=repo)
+
+    assert audited.returncode == 0
+    assert "out_of_scope=1, new=0" in audited.stdout
+    assert "stale=" not in audited.stdout
 
 
 def test_config_loads_data_only_rule(tmp_path: Path):

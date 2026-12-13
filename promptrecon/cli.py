@@ -63,6 +63,26 @@ def _scan(args: argparse.Namespace, *, use_baseline: bool = True) -> ScanResult:
 
 def cmd_scan(args: argparse.Namespace) -> int:
     result, rules = _scan_with_rules(args)
+    target = Path(args.directory or args.path or ".")
+    config_root = target.parent if target.is_file() else target
+    config_path = Path(args.config) if args.config else config_root / ".promptrecon.toml"
+    protected_paths: list[Path] = []
+    if target.is_file():
+        protected_paths.append(target)
+    if args.config or config_path.exists():
+        protected_paths.append(config_path)
+    if args.baseline:
+        protected_paths.append(Path(args.baseline))
+    default_baseline_path = config_root / ".promptrecon.baseline.json"
+    if default_baseline_path.exists():
+        protected_paths.append(default_baseline_path)
+
+    if args.staged or args.history:
+        finding_root = repo_root(config_root)
+    else:
+        finding_root = config_root
+    protected_paths.extend(finding_root / finding.path for finding in result.findings)
+
     if args.min_severity:
         min_severity = Severity(args.min_severity)
         result.findings = [finding for finding in result.findings if finding.severity.rank >= min_severity.rank]
@@ -76,7 +96,14 @@ def cmd_scan(args: argparse.Namespace) -> int:
             fmt, output = legacy_format, legacy
     if args.verbose:
         _print_scan_diagnostics(args, result, rules)
-    render_report(result, fmt, output, rules=rules, quiet=args.quiet)
+    render_report(
+        result,
+        fmt,
+        output,
+        rules=rules,
+        quiet=args.quiet,
+        protected_paths=protected_paths,
+    )
     if result.errors:
         return 2
     if args.fail_on:
@@ -289,6 +316,22 @@ def cmd_rules_list(args: argparse.Namespace) -> int:
 
 def cmd_baseline(args: argparse.Namespace) -> int:
     baseline_path = Path(args.baseline)
+    target = Path(getattr(args, "directory", None) or getattr(args, "path", None) or ".")
+    staged = bool(getattr(args, "staged", False))
+    history = bool(getattr(args, "history", False))
+    partial_scope = staged or history or target.is_file()
+    if staged:
+        scope_label = "staged"
+    elif history:
+        scope_label = "history"
+    else:
+        scope_label = "single-file"
+    if args.action == "prune" and partial_scope:
+        raise ValueError(
+            f"baseline prune is not allowed with a partial scan scope ({scope_label}); "
+            "run against the full target directory instead"
+        )
+
     existing = None
     if args.action in ("update", "audit", "prune", "diff"):
         existing = load_baseline(
@@ -310,13 +353,20 @@ def cmd_baseline(args: argparse.Namespace) -> int:
     assert existing is not None
     diff = compare_baseline(existing, result.findings)
     if args.action == "update":
-        entries = diff.active | diff.added
+        entries = (existing.entries | diff.added) if partial_scope else (diff.active | diff.added)
         write_baseline_entries(baseline_path, entries, force=True)
-        print(
-            f"Updated baseline: wrote {len(entries)} fingerprint(s); "
-            f"active/retained={len(diff.active)}, added={len(diff.added)}, "
-            f"removed/stale={len(diff.stale)}."
-        )
+        if partial_scope:
+            print(
+                f"Updated baseline ({scope_label} scope): wrote {len(entries)} fingerprint(s); "
+                f"retained={len(existing.entries)}, added={len(diff.added)}, "
+                f"out_of_scope_preserved={len(diff.stale)}."
+            )
+        else:
+            print(
+                f"Updated baseline: wrote {len(entries)} fingerprint(s); "
+                f"active/retained={len(diff.active)}, added={len(diff.added)}, "
+                f"removed/stale={len(diff.stale)}."
+            )
         return 0
     if args.action == "prune":
         write_baseline_entries(baseline_path, diff.active, force=True)
@@ -327,10 +377,16 @@ def cmd_baseline(args: argparse.Namespace) -> int:
         )
         return 0
     if args.action == "audit":
-        print(
-            f"Baseline contains {len(existing.entries)} fingerprint(s); "
-            f"active={len(diff.active)}, stale={len(diff.stale)}, new={len(diff.added)}."
-        )
+        if partial_scope:
+            print(
+                f"Baseline contains {len(existing.entries)} fingerprint(s); "
+                f"active={len(diff.active)}, out_of_scope={len(diff.stale)}, new={len(diff.added)}."
+            )
+        else:
+            print(
+                f"Baseline contains {len(existing.entries)} fingerprint(s); "
+                f"active={len(diff.active)}, stale={len(diff.stale)}, new={len(diff.added)}."
+            )
         return 1 if diff.added else 0
 
     print(f"Baseline diff: active={len(diff.active)}, added={len(diff.added)}, stale={len(diff.stale)}.")

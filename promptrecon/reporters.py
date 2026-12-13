@@ -5,7 +5,9 @@ from __future__ import annotations
 import csv
 import io
 import json
+import os
 import sys
+import tempfile
 from collections.abc import Iterable
 from pathlib import Path
 
@@ -33,6 +35,18 @@ SARIF_LEVEL_MAP: dict[Severity, str] = {
     Severity.MEDIUM: "warning",
     Severity.LOW: "note",
 }
+
+
+def _matches_path(destination: Path, candidate: Path) -> bool:
+    """Return whether two paths identify the same file, including links."""
+    if destination.resolve() == candidate.resolve():
+        return True
+    if destination.exists() and candidate.exists():
+        try:
+            return os.path.samefile(destination, candidate)
+        except OSError:
+            return False
+    return False
 
 
 def format_json(result: ScanResult) -> str:
@@ -218,6 +232,7 @@ def render_report(
     *,
     rules: Iterable[Rule] | None = None,
     quiet: bool = False,
+    protected_paths: Iterable[Path] = (),
 ) -> None:
     """Render a report to the console or a UTF-8 output file."""
     for error in result.errors:
@@ -243,4 +258,28 @@ def render_report(
     if output == "-":
         sys.stdout.write(report)
     else:
-        Path(output).write_text(report, encoding="utf-8")
+        destination = Path(output)
+        if destination.exists() and destination.is_dir():
+            raise ValueError(f"report output path is a directory: {destination}")
+        if ".git" in destination.resolve().parts:
+            raise ValueError(f"refusing to write report inside a .git directory: {destination}")
+        if any(_matches_path(destination, candidate) for candidate in protected_paths):
+            raise ValueError(f"refusing to overwrite protected input/state file: {destination}")
+
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        existing_mode = destination.stat().st_mode if destination.exists() else None
+        temporary_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile("wb", dir=destination.parent, delete=False) as handle:
+                temporary_path = Path(handle.name)
+                handle.write(report.encode("utf-8"))
+            if existing_mode is not None:
+                os.chmod(temporary_path, existing_mode)
+            os.replace(temporary_path, destination)
+        except BaseException:
+            if temporary_path is not None:
+                try:
+                    temporary_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            raise
