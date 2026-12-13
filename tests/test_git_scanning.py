@@ -165,8 +165,8 @@ def test_history_tracks_each_path_across_renames_with_one_blob_scan_and_log(
 ):
     root = _repo(tmp_path)
     shared = f"payload: {_secret()}\n"
-    (root / "a.py").write_text(shared)
-    (root / "b.py").write_text(shared)
+    (root / "a.py").write_text(shared, encoding="utf-8", newline="\n")
+    (root / "b.py").write_text(shared, encoding="utf-8", newline="\n")
     first = _commit(root, "add shared blob")
     _git(root, "mv", "b.py", "c.py")
     second = _commit(root, "rename b to c")
