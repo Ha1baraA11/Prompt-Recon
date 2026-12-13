@@ -1,11 +1,15 @@
+import argparse
 import json
+import stat
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 
-from promptrecon.baseline import load_baseline, write_baseline
+import promptrecon.baseline as baseline_module
+import promptrecon.cli as cli_module
+from promptrecon.baseline import Baseline, compare_baseline, load_baseline, write_baseline, write_baseline_entries
 from promptrecon.config import load_config
 from promptrecon.core import (
     build_ignore_spec,
@@ -17,12 +21,12 @@ from promptrecon.core import (
     scan_worktree,
     should_ignore,
 )
-from promptrecon.models import Finding, ScanOptions, Severity
+from promptrecon.models import Finding, ScanOptions, ScanResult, Severity
 from promptrecon.rules.defaults import builtin_rules
 
 
 def test_detection_is_redacted_and_allowlisted():
-    content = 'token = "real-value-12345678"\n# promptrecon: allow\nsecret = "known-value-12345678"\n'
+    content = 'token = "real-value-12345678"\n# promptrecon: allow\nsecret = "known-value-12345678"\n'  # promptrecon: allow
     findings = scan_content(content, builtin_rules(), "settings.py")
     assert findings
     assert all("real-value" not in item.redacted for item in findings)
@@ -30,12 +34,12 @@ def test_detection_is_redacted_and_allowlisted():
 
 
 def test_baseline_contains_fingerprints_only(tmp_path: Path):
-    finding = Finding("demo", "a.py", 1, Severity.HIGH, 1.0, "[REDACTED]", fingerprint("demo", "a.py", "secret-value"))
+    finding = Finding("demo", "a.py", 1, Severity.HIGH, 1.0, "[REDACTED]", fingerprint("demo", "a.py", "secret-value"))  # promptrecon: allow
     path = tmp_path / "baseline.json"
     write_baseline(path, [finding])
     payload = json.loads(path.read_text())
     assert payload["entries"] == [finding.fingerprint]
-    assert "secret-value" not in path.read_text()
+    assert "secret-value" not in path.read_text()  # promptrecon: allow
     assert load_baseline(path).contains(finding)
 
 
@@ -51,6 +55,189 @@ def test_baseline_rejects_bad_files_and_requires_force(tmp_path: Path):
     with pytest.raises(FileExistsError):
         write_baseline(path, [finding])
     write_baseline(path, [finding], force=True)
+
+
+def test_compare_baseline_splits_active_stale_and_added():
+    first = Finding("demo", "a.py", 1, Severity.HIGH, 1.0, "[REDACTED]", "a" * 64)
+    second = Finding("demo", "b.py", 1, Severity.HIGH, 1.0, "[REDACTED]", "b" * 64)
+    third = Finding("demo", "c.py", 1, Severity.HIGH, 1.0, "[REDACTED]", "c" * 64)
+
+    diff = compare_baseline(Baseline(frozenset({first.fingerprint, second.fingerprint})), [first, third])
+
+    assert diff.active == frozenset({first.fingerprint})
+    assert diff.stale == frozenset({second.fingerprint})
+    assert diff.added == frozenset({third.fingerprint})
+
+
+def _baseline_command(action: str, target: Path, baseline: Path) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, "-m", "promptrecon", "baseline", action, str(target), "--baseline", str(baseline)],
+        capture_output=True,
+        text=True,
+    )
+
+
+def test_baseline_create_update_audit_unchanged_target_keeps_fingerprint(tmp_path: Path):
+    target = tmp_path / "sample"
+    target.mkdir()
+    sample_secret = "sample-secret-value-1234"  # promptrecon: allow
+    (target / "settings.py").write_text(f'api_key = "{sample_secret}"\n')  # promptrecon: allow
+    baseline_path = tmp_path / "baseline.json"
+
+    created = _baseline_command("create", target, baseline_path)
+    assert created.returncode == 0
+    original_entries = json.loads(baseline_path.read_text())["entries"]
+    assert len(original_entries) == 1
+
+    updated = _baseline_command("update", target, baseline_path)
+    assert updated.returncode == 0
+    assert json.loads(baseline_path.read_text())["entries"] == original_entries
+    assert "active/retained=1" in updated.stdout
+    assert "added=0" in updated.stdout
+    assert "removed/stale=0" in updated.stdout
+
+    audited = _baseline_command("audit", target, baseline_path)
+    assert audited.returncode == 0
+    assert "Baseline contains 1 fingerprint(s)" in audited.stdout
+    assert "active=1, stale=0, new=0" in audited.stdout
+
+
+def test_baseline_update_retains_active_adds_new_and_removes_stale(tmp_path: Path):
+    target = tmp_path / "sample"
+    target.mkdir()
+    retained_secret = "retained-secret-value-1234"  # promptrecon: allow
+    removed_secret = "removed-secret-value-1234"  # promptrecon: allow
+    added_secret = "added-secret-value-1234"  # promptrecon: allow
+    (target / "retained.py").write_text(f'api_key = "{retained_secret}"\n')  # promptrecon: allow
+    removed_file = target / "removed.py"
+    removed_file.write_text(f'api_key = "{removed_secret}"\n')  # promptrecon: allow
+    baseline_path = tmp_path / "baseline.json"
+    assert _baseline_command("create", target, baseline_path).returncode == 0
+
+    removed_file.unlink()
+    (target / "added.py").write_text(f'api_key = "{added_secret}"\n')  # promptrecon: allow
+    updated = _baseline_command("update", target, baseline_path)
+
+    assert updated.returncode == 0
+    assert "active/retained=1, added=1, removed/stale=1" in updated.stdout
+    assert len(json.loads(baseline_path.read_text())["entries"]) == 2
+    assert _baseline_command("audit", target, baseline_path).returncode == 0
+
+
+def test_baseline_prune_drops_stale_without_adding_new_findings(tmp_path: Path):
+    target = tmp_path / "sample"
+    target.mkdir()
+    old_secret = "old-secret-value-123456"  # promptrecon: allow
+    new_secret = "new-secret-value-123456"  # promptrecon: allow
+    old_file = target / "old.py"
+    old_file.write_text(f'api_key = "{old_secret}"\n')  # promptrecon: allow
+    baseline_path = tmp_path / "baseline.json"
+    assert _baseline_command("create", target, baseline_path).returncode == 0
+
+    old_file.unlink()
+    (target / "new.py").write_text(f'api_key = "{new_secret}"\n')  # promptrecon: allow
+    pruned = _baseline_command("prune", target, baseline_path)
+
+    assert pruned.returncode == 0
+    assert "Pruned 1 stale fingerprint(s)" in pruned.stdout
+    assert "active/remaining=0" in pruned.stdout
+    assert json.loads(baseline_path.read_text())["entries"] == []
+
+    audited = _baseline_command("audit", target, baseline_path)
+    assert audited.returncode == 1
+    assert "active=0, stale=0, new=1" in audited.stdout
+
+
+def test_baseline_diff_reports_changes_without_writing_file(tmp_path: Path):
+    target = tmp_path / "sample"
+    target.mkdir()
+    active_secret = "active-secret-value-1234"  # promptrecon: allow
+    stale_secret = "stale-secret-value-1234"  # promptrecon: allow
+    added_secret = "added-secret-value-1234"  # promptrecon: allow
+    (target / "active.py").write_text(f'api_key = "{active_secret}"\n')  # promptrecon: allow
+    stale_file = target / "stale.py"
+    stale_file.write_text(f'api_key = "{stale_secret}"\n')  # promptrecon: allow
+    baseline_path = tmp_path / "baseline.json"
+    assert _baseline_command("create", target, baseline_path).returncode == 0
+    before = baseline_path.read_bytes()
+
+    stale_file.unlink()
+    (target / "added.py").write_text(f'api_key = "{added_secret}"\n')  # promptrecon: allow
+    diff = _baseline_command("diff", target, baseline_path)
+
+    assert diff.returncode == 0
+    assert "active=1, added=1, stale=1" in diff.stdout
+    assert any(line.startswith("+ ") and len(line) == 14 for line in diff.stdout.splitlines())
+    assert any(line.startswith("- ") and len(line) == 14 for line in diff.stdout.splitlines())
+    assert baseline_path.read_bytes() == before
+
+
+@pytest.mark.parametrize("action", ["audit", "prune", "diff"])
+def test_baseline_read_actions_require_existing_file(action: str, tmp_path: Path):
+    target = tmp_path / "sample"
+    target.mkdir()
+    baseline_path = tmp_path / "missing.json"
+
+    result = _baseline_command(action, target, baseline_path)
+
+    assert result.returncode == 2
+    assert f"baseline does not exist: {baseline_path}" in result.stderr
+    assert not baseline_path.exists()
+
+
+def test_load_baseline_can_require_a_path():
+    with pytest.raises(ValueError, match="baseline does not exist: None"):
+        load_baseline(None, require_exists=True)
+
+
+def test_atomic_baseline_writes_preserve_permissions_and_unique_entries(tmp_path: Path):
+    path = tmp_path / "nested" / "baseline.json"
+    entries = ["b" * 64, "a" * 64, "b" * 64]
+    write_baseline_entries(path, entries)
+    assert json.loads(path.read_text())["entries"] == ["a" * 64, "b" * 64]
+
+    path.chmod(0o640)
+    finding = Finding("demo", "a.py", 1, Severity.HIGH, 1.0, "[REDACTED]", "c" * 64)
+    write_baseline(path, [finding], force=True)
+    assert stat.S_IMODE(path.stat().st_mode) == 0o640
+
+    write_baseline_entries(path, ["d" * 64], force=True)
+    assert stat.S_IMODE(path.stat().st_mode) == 0o640
+
+
+def test_atomic_baseline_write_cleans_temp_file_after_replace_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    path = tmp_path / "baseline.json"
+    write_baseline_entries(path, ["a" * 64])
+    before = path.read_bytes()
+
+    def fail_replace(_source: object, _destination: object) -> None:
+        raise OSError("replace failed")
+
+    monkeypatch.setattr(baseline_module.os, "replace", fail_replace)
+    with pytest.raises(OSError, match="replace failed"):
+        write_baseline_entries(path, ["b" * 64], force=True)
+
+    assert path.read_bytes() == before
+    assert list(tmp_path.glob("tmp*")) == []
+
+
+@pytest.mark.parametrize("action", ["create", "update", "audit", "prune", "diff"])
+def test_baseline_commands_do_not_write_after_incomplete_scan(
+    action: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    baseline_path = tmp_path / "baseline.json"
+    if action in ("audit", "prune", "diff"):
+        write_baseline_entries(baseline_path, ["a" * 64])
+    before = baseline_path.read_bytes() if baseline_path.exists() else None
+    monkeypatch.setattr(cli_module, "_scan", lambda _args, *, use_baseline=True: ScanResult(errors=["cannot read sample.py"]))
+    args = argparse.Namespace(action=action, baseline=str(baseline_path), force=False)
+
+    result = cli_module.cmd_baseline(args)
+
+    captured = capsys.readouterr()
+    assert result == 2
+    assert "Prompt-Recon error: cannot read sample.py" in captured.err
+    assert (baseline_path.read_bytes() if baseline_path.exists() else None) == before
 
 
 def test_config_loads_data_only_rule(tmp_path: Path):

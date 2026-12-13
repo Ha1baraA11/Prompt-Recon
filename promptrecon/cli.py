@@ -15,7 +15,7 @@ from pathlib import Path
 from rich.console import Console
 from rich.table import Table
 
-from .baseline import load_baseline, write_baseline
+from .baseline import compare_baseline, load_baseline, write_baseline, write_baseline_entries
 from .config import load_config
 from .core import build_ignore_spec, scan_worktree
 from .git import GitError, repo_root, scan_history, scan_staged
@@ -80,7 +80,7 @@ def _render(result: ScanResult, fmt: str, output: str | None) -> None:
         destination.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
 
 
-def _scan(args: argparse.Namespace) -> ScanResult:
+def _scan(args: argparse.Namespace, *, use_baseline: bool = True) -> ScanResult:
     target = Path(getattr(args, "directory", None) or getattr(args, "path", None) or ".")
     if not target.exists():
         raise ValueError(f"scan target does not exist: {target}")
@@ -89,7 +89,7 @@ def _scan(args: argparse.Namespace) -> ScanResult:
     config_root = target.parent if target.is_file() else target
     config_path = Path(args.config) if args.config else config_root / ".promptrecon.toml"
     config = load_config(config_path)
-    baseline = load_baseline(Path(args.baseline)) if args.baseline else None
+    baseline = load_baseline(Path(args.baseline)) if use_baseline and args.baseline else None
     options = ScanOptions(root=target, max_file_size=config.max_file_size, source="worktree")
     rules = _rules(config, args.rules_dir)
     ignore_spec = build_ignore_spec(config_root, list(config.excludes))
@@ -117,13 +117,58 @@ def cmd_scan(args: argparse.Namespace) -> int:
 
 
 def cmd_baseline(args: argparse.Namespace) -> int:
-    if args.action == "audit":
-        baseline = load_baseline(Path(args.baseline))
-        print(f"Baseline contains {len(baseline.entries)} fingerprint(s).")
+    baseline_path = Path(args.baseline)
+    existing = None
+    if args.action in ("update", "audit", "prune", "diff"):
+        existing = load_baseline(
+            baseline_path,
+            require_exists=args.action in ("audit", "prune", "diff"),
+        )
+
+    result = _scan(args, use_baseline=False)
+    if result.errors:
+        for error in result.errors:
+            print(f"Prompt-Recon error: {error}", file=sys.stderr)
+        return 2
+
+    if args.action == "create":
+        write_baseline(baseline_path, result.findings, force=args.force)
+        print(f"Wrote {len({finding.fingerprint for finding in result.findings})} fingerprint(s) to {baseline_path}.")
         return 0
-    result = _scan(args)
-    write_baseline(Path(args.baseline), result.findings, force=args.force or args.action == "update")
-    print(f"Wrote {len(result.findings)} fingerprint(s) to {args.baseline}.")
+
+    assert existing is not None
+    diff = compare_baseline(existing, result.findings)
+    if args.action == "update":
+        entries = diff.active | diff.added
+        write_baseline_entries(baseline_path, entries, force=True)
+        print(
+            f"Updated baseline: wrote {len(entries)} fingerprint(s); "
+            f"active/retained={len(diff.active)}, added={len(diff.added)}, "
+            f"removed/stale={len(diff.stale)}."
+        )
+        return 0
+    if args.action == "prune":
+        write_baseline_entries(baseline_path, diff.active, force=True)
+        print(
+            f"Pruned {len(diff.stale)} stale fingerprint(s); "
+            f"active/remaining={len(diff.active)}; "
+            f"left {len(diff.added)} new fingerprint(s) unbaselined."
+        )
+        return 0
+    if args.action == "audit":
+        print(
+            f"Baseline contains {len(existing.entries)} fingerprint(s); "
+            f"active={len(diff.active)}, stale={len(diff.stale)}, new={len(diff.added)}."
+        )
+        return 1 if diff.added else 0
+
+    print(f"Baseline diff: active={len(diff.active)}, added={len(diff.added)}, stale={len(diff.stale)}.")
+    for fingerprint in sorted(diff.active):
+        print(f"  = {fingerprint[:12]}")
+    for fingerprint in sorted(diff.added):
+        print(f"+ {fingerprint[:12]}")
+    for fingerprint in sorted(diff.stale):
+        print(f"- {fingerprint[:12]}")
     return 0
 
 
@@ -207,8 +252,8 @@ def build_parser() -> argparse.ArgumentParser:
     scan.add_argument("--jsonl")
     scan.add_argument("--csv")
     scan.add_argument("--md")
-    baseline = sub.add_parser("baseline", help="create, update, or audit a baseline")
-    baseline.add_argument("action", choices=("create", "update", "audit"))
+    baseline = sub.add_parser("baseline", help="create, update, audit, prune, or diff a baseline")
+    baseline.add_argument("action", choices=("create", "update", "audit", "prune", "diff"))
     baseline.add_argument("path", nargs="?", default=".")
     baseline.add_argument("--baseline", default=".promptrecon.baseline.json")
     baseline.add_argument("--force", action="store_true")
