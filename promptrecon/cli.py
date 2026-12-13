@@ -3,83 +3,29 @@
 from __future__ import annotations
 
 import argparse
-import csv
-import json
 import stat
 import sys
 import warnings
 from pathlib import Path
 
-from rich.console import Console
-from rich.table import Table
-
 from .baseline import compare_baseline, load_baseline, write_baseline, write_baseline_entries
 from .config import load_config
 from .core import build_ignore_spec, scan_worktree
 from .git import GitError, repo_root, scan_history, scan_staged
-from .models import Finding, ScanOptions, ScanResult
+from .models import Rule, ScanOptions, ScanResult
 from .remediation import apply_python_patch, plan_python_patch
+from .reporters import render_report
 from .rules.defaults import builtin_rules
 
 
-def _rules(config, rules_dir: str | None):
+def _rules(config, rules_dir: str | None) -> tuple[Rule, ...]:
     if rules_dir:
         warnings.warn("--rules-dir executes Python and is deprecated; use [[rule]] in .promptrecon.toml", stacklevel=2)
     rules = list(builtin_rules()) + list(config.rules)
     return tuple(rule for rule in rules if rule.id not in config.disabled_rules)
 
 
-def _render(result: ScanResult, fmt: str, output: str | None) -> None:
-    records = [finding.as_dict() for finding in result.findings]
-    for error in result.errors:
-        print(f"Prompt-Recon error: {error}", file=sys.stderr)
-    if fmt == "console":
-        console = Console()
-        if not records:
-            if result.errors:
-                console.print("[yellow]Scan incomplete. No findings were reported.[/yellow]")
-            else:
-                console.print("[green]Scan complete. No new secrets found.[/green]")
-        else:
-            table = Table(title="Prompt-Recon findings", show_lines=True)
-            for column in ("Severity", "Rule", "File", "Line", "Value", "Source"):
-                table.add_column(column)
-            for finding in result.findings:
-                table.add_row(finding.severity.value, finding.rule_id, finding.path, str(finding.line), finding.redacted, finding.source)
-            console.print(table)
-        summary = f"Scanned {result.scanned_files} file(s); suppressed {result.suppressed_findings}; skipped {result.skipped_files}"
-        if result.errors:
-            summary += f"; errors {len(result.errors)}"
-        console.print(summary + ".")
-        return
-    if not output:
-        raise ValueError(f"--output is required for {fmt}")
-    destination = Path(output)
-    if fmt == "jsonl":
-        destination.write_text("".join(json.dumps(item, sort_keys=True) + "\n" for item in records), encoding="utf-8")
-    elif fmt == "csv":
-        with destination.open("w", newline="", encoding="utf-8") as handle:
-            writer = csv.DictWriter(handle, fieldnames=list(Finding.__dataclass_fields__))
-            writer.writeheader()
-            writer.writerows(records)
-    elif fmt == "markdown":
-        rows = ["# Prompt-Recon Scan Report", "", f"**Total:** {len(records)}", "", "| Severity | Rule | File | Line | Value |", "| :--- | :--- | :--- | ---: | :--- |"]
-        rows.extend(f"| {item['severity']} | {item['rule_id']} | {item['path']} | {item['line']} | {item['redacted']} |" for item in records)
-        destination.write_text("\n".join(rows) + "\n", encoding="utf-8")
-    elif fmt == "sarif":
-        sarif_results = []
-        for item in records:
-            sarif_results.append({
-                "ruleId": item["rule_id"],
-                "level": item["severity"],
-                "message": {"text": item["redacted"]},
-                "locations": [{"physicalLocation": {"artifactLocation": {"uri": item["path"]}, "region": {"startLine": item["line"]}}}],
-            })
-        payload = {"version": "2.1.0", "$schema": "https://json.schemastore.org/sarif-2.1.0.json", "runs": [{"tool": {"driver": {"name": "Prompt-Recon"}}, "results": sarif_results}]}
-        destination.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-
-
-def _scan(args: argparse.Namespace, *, use_baseline: bool = True) -> ScanResult:
+def _scan_with_rules(args: argparse.Namespace, *, use_baseline: bool = True) -> tuple[ScanResult, tuple[Rule, ...]]:
     target = Path(getattr(args, "directory", None) or getattr(args, "path", None) or ".")
     if not target.exists():
         raise ValueError(f"scan target does not exist: {target}")
@@ -94,14 +40,21 @@ def _scan(args: argparse.Namespace, *, use_baseline: bool = True) -> ScanResult:
     ignore_spec = build_ignore_spec(config_root, list(config.excludes))
     git_root = config_root
     if args.staged:
-        return scan_staged(git_root, options, rules, ignore_spec, baseline)
-    if args.history:
-        return scan_history(git_root, options, rules, ignore_spec, baseline, args.ref)
-    return scan_worktree(options, rules, ignore_spec, baseline)
+        result = scan_staged(git_root, options, rules, ignore_spec, baseline)
+    elif args.history:
+        result = scan_history(git_root, options, rules, ignore_spec, baseline, args.ref)
+    else:
+        result = scan_worktree(options, rules, ignore_spec, baseline)
+    return result, rules
+
+
+def _scan(args: argparse.Namespace, *, use_baseline: bool = True) -> ScanResult:
+    result, _ = _scan_with_rules(args, use_baseline=use_baseline)
+    return result
 
 
 def cmd_scan(args: argparse.Namespace) -> int:
-    result = _scan(args)
+    result, rules = _scan_with_rules(args)
     fmt = args.format
     output = args.output
     for legacy, legacy_format in ((args.jsonl, "jsonl"), (args.csv, "csv"), (args.md, "markdown")):
@@ -109,7 +62,7 @@ def cmd_scan(args: argparse.Namespace) -> int:
             if args.format != "console" or args.output:
                 raise ValueError("legacy output flags cannot be combined with --format/--output")
             fmt, output = legacy_format, legacy
-    _render(result, fmt, output)
+    render_report(result, fmt, output, rules=rules)
     if result.errors:
         return 2
     return 1 if result.findings else 0
@@ -228,7 +181,7 @@ def build_parser() -> argparse.ArgumentParser:
     scan.add_argument("--config")
     scan.add_argument("--baseline")
     scan.add_argument("--rules-dir")
-    scan.add_argument("--format", choices=("console", "jsonl", "csv", "markdown", "sarif"), default="console")
+    scan.add_argument("--format", choices=("console", "json", "jsonl", "csv", "markdown", "sarif"), default="console")
     scan.add_argument("--output")
     scan.add_argument("--jsonl")
     scan.add_argument("--csv")

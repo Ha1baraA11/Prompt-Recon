@@ -1,0 +1,235 @@
+"""Independent serializers and console rendering for scan reports."""
+
+from __future__ import annotations
+
+import csv
+import io
+import json
+import sys
+from collections.abc import Iterable
+from pathlib import Path
+
+from rich.console import Console
+from rich.table import Table
+
+from . import __version__
+from .models import Rule, ScanResult, Severity
+
+CSV_FIELDNAMES = (
+    "severity",
+    "rule_id",
+    "path",
+    "line",
+    "confidence",
+    "redacted",
+    "fingerprint",
+    "source",
+    "commit",
+)
+
+SARIF_LEVEL_MAP: dict[Severity, str] = {
+    Severity.CRITICAL: "error",
+    Severity.HIGH: "error",
+    Severity.MEDIUM: "warning",
+    Severity.LOW: "note",
+}
+
+
+def format_json(result: ScanResult) -> str:
+    """Serialize a scan as a structured JSON report."""
+    payload = {
+        "version": __version__,
+        "summary": {
+            "total": len(result.findings),
+            "scanned_files": result.scanned_files,
+            "suppressed_findings": result.suppressed_findings,
+            "skipped_files": result.skipped_files,
+            "errors": len(result.errors),
+        },
+        "errors": list(result.errors),
+        "findings": [finding.to_record() for finding in result.findings],
+    }
+    return json.dumps(payload, indent=2) + "\n"
+
+
+def format_jsonl(result: ScanResult) -> str:
+    """Serialize one backward-compatible finding object per line."""
+    return "".join(json.dumps(finding.as_dict(), sort_keys=True) + "\n" for finding in result.findings)
+
+
+def format_csv(result: ScanResult) -> str:
+    """Serialize canonical finding records as CSV."""
+    buffer = io.StringIO(newline="")
+    writer = csv.DictWriter(buffer, fieldnames=CSV_FIELDNAMES, extrasaction="raise", lineterminator="\n")
+    writer.writeheader()
+    writer.writerows([finding.to_record() for finding in result.findings])
+    return buffer.getvalue()
+
+
+def _markdown_cell(value: object) -> str:
+    text = str(value)
+    return text.replace("|", r"\|").replace("\r\n", "<br>").replace("\r", "<br>").replace("\n", "<br>")
+
+
+def format_markdown(result: ScanResult) -> str:
+    """Serialize findings as a Markdown report with safe table cells."""
+    lines = [
+        "# Prompt-Recon Scan Report",
+        "",
+        f"**Total findings:** {len(result.findings)}",
+        f"**Scanned files:** {result.scanned_files}",
+        f"**Suppressed findings:** {result.suppressed_findings}",
+        f"**Skipped files:** {result.skipped_files}",
+        f"**Errors:** {len(result.errors)}",
+        "",
+        "| Severity | Rule | File | Line | Value |",
+        "| :--- | :--- | :--- | ---: | :--- |",
+    ]
+    for finding in result.findings:
+        cells = (
+            finding.severity.value,
+            finding.rule_id,
+            finding.path,
+            finding.line,
+            finding.redacted,
+        )
+        lines.append("| " + " | ".join(_markdown_cell(cell) for cell in cells) + " |")
+    if result.errors:
+        lines.extend(("", "## Errors", ""))
+        lines.extend(f"- {_markdown_cell(error)}" for error in result.errors)
+    return "\n".join(lines) + "\n"
+
+
+def format_sarif(result: ScanResult, *, rules: Iterable[Rule] | None = None) -> str:
+    """Serialize findings as a SARIF 2.1.0 report."""
+    rules_by_id = {rule.id: rule for rule in rules or ()}
+    finding_severity: dict[str, Severity] = {}
+    for finding in result.findings:
+        finding_severity.setdefault(finding.rule_id, finding.severity)
+
+    descriptors = []
+    for rule_id in sorted(finding_severity):
+        rule = rules_by_id.get(rule_id)
+        severity = rule.severity if rule is not None else finding_severity[rule_id]
+        description = rule.description if rule is not None else rule_id
+        descriptors.append(
+            {
+                "id": rule_id,
+                "name": rule_id,
+                "shortDescription": {"text": description},
+                "defaultConfiguration": {"level": SARIF_LEVEL_MAP[severity]},
+                "properties": {"severity": severity.value},
+            }
+        )
+
+    sarif_results = []
+    for finding in result.findings:
+        properties: dict[str, object] = {
+            "severity": finding.severity.value,
+            "confidence": finding.confidence,
+            "fingerprint": finding.fingerprint,
+            "source": finding.source,
+        }
+        if finding.commit is not None:
+            properties["commit"] = finding.commit
+        sarif_results.append(
+            {
+                "ruleId": finding.rule_id,
+                "level": SARIF_LEVEL_MAP[finding.severity],
+                "message": {"text": f"{finding.rule_id} detected: {finding.redacted}"},
+                "locations": [
+                    {
+                        "physicalLocation": {
+                            "artifactLocation": {"uri": finding.path},
+                            "region": {"startLine": finding.line},
+                        }
+                    }
+                ],
+                "partialFingerprints": {"primaryLocationLineHash": finding.fingerprint},
+                "properties": properties,
+            }
+        )
+
+    payload = {
+        "version": "2.1.0",
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "runs": [
+            {
+                "tool": {
+                    "driver": {
+                        "name": "Prompt-Recon",
+                        "version": __version__,
+                        "informationUri": "https://github.com/Ha1baraA11/Prompt-Recon",
+                        "rules": descriptors,
+                    }
+                },
+                "results": sarif_results,
+            }
+        ],
+    }
+    return json.dumps(payload, indent=2) + "\n"
+
+
+def render_console(result: ScanResult, *, console: Console | None = None) -> None:
+    """Render a scan result as a human-readable Rich report."""
+    console = console or Console()
+    if not result.findings:
+        if result.errors:
+            console.print("[yellow]Scan incomplete. No findings were reported.[/yellow]")
+        else:
+            console.print("[green]Scan complete. No new secrets found.[/green]")
+    else:
+        table = Table(title="Prompt-Recon findings", show_lines=True)
+        for column in ("Severity", "Rule", "File", "Line", "Value", "Source"):
+            table.add_column(column)
+        for finding in result.findings:
+            table.add_row(
+                finding.severity.value,
+                finding.rule_id,
+                finding.path,
+                str(finding.line),
+                finding.redacted,
+                finding.source,
+            )
+        console.print(table)
+    summary = (
+        f"Scanned {result.scanned_files} file(s); suppressed {result.suppressed_findings}; "
+        f"skipped {result.skipped_files}"
+    )
+    if result.errors:
+        summary += f"; errors {len(result.errors)}"
+    console.print(summary + ".")
+
+
+def render_report(
+    result: ScanResult,
+    fmt: str,
+    output: str | None,
+    *,
+    rules: Iterable[Rule] | None = None,
+) -> None:
+    """Render a report to the console or a UTF-8 output file."""
+    for error in result.errors:
+        print(f"Prompt-Recon error: {error}", file=sys.stderr)
+    if fmt == "console":
+        render_console(result)
+        return
+    if output is None:
+        raise ValueError(f"--output is required for {fmt}")
+
+    serializers = {
+        "json": format_json,
+        "jsonl": format_jsonl,
+        "csv": format_csv,
+        "markdown": format_markdown,
+        "sarif": lambda scan_result: format_sarif(scan_result, rules=rules),
+    }
+    try:
+        serializer = serializers[fmt]
+    except KeyError as exc:
+        raise ValueError(f"unsupported report format: {fmt}") from exc
+    report = serializer(result)
+    if output == "-":
+        sys.stdout.write(report)
+    else:
+        Path(output).write_text(report, encoding="utf-8")

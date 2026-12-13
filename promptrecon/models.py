@@ -36,6 +36,20 @@ class Finding:
     source: str = "worktree"
     commit: str | None = None
 
+    def to_record(self) -> dict[str, object]:
+        """Return the canonical finding record used by report formats."""
+        return {
+            "severity": self.severity.value,
+            "rule_id": self.rule_id,
+            "path": self.path,
+            "line": self.line,
+            "confidence": self.confidence,
+            "redacted": self.redacted,
+            "fingerprint": self.fingerprint,
+            "source": self.source,
+            "commit": self.commit,
+        }
+
     def as_dict(self) -> dict[str, object]:
         return {
             "rule_id": self.rule_id,
