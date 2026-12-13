@@ -32,10 +32,15 @@ def _rules(config, rules_dir: str | None):
 
 def _render(result: ScanResult, fmt: str, output: str | None) -> None:
     records = [finding.as_dict() for finding in result.findings]
+    for error in result.errors:
+        print(f"Prompt-Recon error: {error}", file=sys.stderr)
     if fmt == "console":
         console = Console()
         if not records:
-            console.print("[green]Scan complete. No new secrets found.[/green]")
+            if result.errors:
+                console.print("[yellow]Scan incomplete. No findings were reported.[/yellow]")
+            else:
+                console.print("[green]Scan complete. No new secrets found.[/green]")
         else:
             table = Table(title="Prompt-Recon findings", show_lines=True)
             for column in ("Severity", "Rule", "File", "Line", "Value", "Source"):
@@ -43,7 +48,10 @@ def _render(result: ScanResult, fmt: str, output: str | None) -> None:
             for finding in result.findings:
                 table.add_row(finding.severity.value, finding.rule_id, finding.path, str(finding.line), finding.redacted, finding.source)
             console.print(table)
-        console.print(f"Scanned {result.scanned_files} file(s); suppressed {result.suppressed_findings}; skipped {result.skipped_files}.")
+        summary = f"Scanned {result.scanned_files} file(s); suppressed {result.suppressed_findings}; skipped {result.skipped_files}"
+        if result.errors:
+            summary += f"; errors {len(result.errors)}"
+        console.print(summary + ".")
         return
     if not output:
         raise ValueError(f"--output is required for {fmt}")
@@ -73,17 +81,23 @@ def _render(result: ScanResult, fmt: str, output: str | None) -> None:
 
 
 def _scan(args: argparse.Namespace) -> ScanResult:
-    root = Path(getattr(args, "directory", None) or getattr(args, "path", None) or ".").resolve()
-    config_path = Path(args.config) if args.config else root / ".promptrecon.toml"
+    target = Path(getattr(args, "directory", None) or getattr(args, "path", None) or ".")
+    if not target.exists():
+        raise ValueError(f"scan target does not exist: {target}")
+    if not target.is_file() and not target.is_dir():
+        raise ValueError(f"scan target is not a file or directory: {target}")
+    config_root = target.parent if target.is_file() else target
+    config_path = Path(args.config) if args.config else config_root / ".promptrecon.toml"
     config = load_config(config_path)
     baseline = load_baseline(Path(args.baseline)) if args.baseline else None
-    options = ScanOptions(root=root, max_file_size=config.max_file_size, source="worktree")
+    options = ScanOptions(root=target, max_file_size=config.max_file_size, source="worktree")
     rules = _rules(config, args.rules_dir)
-    ignore_spec = build_ignore_spec(root, list(config.excludes))
+    ignore_spec = build_ignore_spec(config_root, list(config.excludes))
+    git_root = config_root
     if args.staged:
-        return scan_staged(root, options, rules, ignore_spec, baseline)
+        return scan_staged(git_root, options, rules, ignore_spec, baseline)
     if args.history:
-        return scan_history(root, options, rules, ignore_spec, baseline, args.ref)
+        return scan_history(git_root, options, rules, ignore_spec, baseline, args.ref)
     return scan_worktree(options, rules, ignore_spec, baseline)
 
 
@@ -97,6 +111,8 @@ def cmd_scan(args: argparse.Namespace) -> int:
                 raise ValueError("legacy output flags cannot be combined with --format/--output")
             fmt, output = legacy_format, legacy
     _render(result, fmt, output)
+    if result.errors:
+        return 2
     return 1 if result.findings else 0
 
 

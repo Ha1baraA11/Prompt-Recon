@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import os
 import re
 from collections.abc import Iterable
 from pathlib import Path
@@ -80,33 +81,61 @@ def build_ignore_spec(root: Path, patterns: Iterable[str]) -> pathspec.PathSpec:
         candidate = root / filename
         if candidate.is_file():
             combined.extend(candidate.read_text(encoding="utf-8", errors="replace").splitlines())
-    return pathspec.PathSpec.from_lines("gitwildmatch", combined)
+    return pathspec.GitIgnoreSpec.from_lines(combined)
 
 
 def scan_worktree(options: ScanOptions, rules: Iterable[Rule], ignore_spec: pathspec.PathSpec, baseline: Baseline | None = None) -> ScanResult:
-    root = options.root.resolve()
+    target = options.root
+    if not target.exists():
+        raise ValueError(f"scan target does not exist: {target}")
+
+    root = target.resolve()
     result = ScanResult()
-    for file_path in root.rglob("*"):
-        if file_path.is_symlink() or not file_path.is_file():
-            continue
-        relative = file_path.relative_to(root).as_posix()
-        if ignore_spec.match_file(relative):
+
+    def scan_path(file_path: Path, relative: str, *, explicit: bool = False) -> None:
+        if not explicit and ignore_spec.match_file(relative):
             result.skipped_files += 1
-            continue
+            return
         try:
             raw = file_path.read_bytes()
         except OSError as exc:
             result.errors.append(f"cannot read {relative}: {exc}")
-            continue
+            return
         if not is_scannable_bytes(raw, options.max_file_size):
             result.skipped_files += 1
-            continue
+            return
         result.scanned_files += 1
         for finding in scan_content(raw, rules, relative, source=options.source):
             if baseline and baseline.contains(finding):
                 result.suppressed_findings += 1
             else:
                 result.findings.append(finding)
+
+    if root.is_file():
+        # An explicitly requested file is scanned regardless of ignore rules.
+        scan_path(root, root.name, explicit=True)
+        return result
+    if not root.is_dir():
+        raise ValueError(f"scan target is not a file or directory: {target}")
+
+    def on_walk_error(exc: OSError) -> None:
+        directory = exc.filename or str(root)
+        result.errors.append(f"cannot read directory {directory}: {exc}")
+
+    for directory, dirnames, filenames in os.walk(root, topdown=True, followlinks=False, onerror=on_walk_error):
+        current = Path(directory)
+        dirnames[:] = [
+            dirname
+            for dirname in dirnames
+            if not (current / dirname).is_symlink()
+            and not ignore_spec.match_file((current / dirname).relative_to(root).as_posix() + "/")
+        ]
+        for filename in filenames:
+            file_path = current / filename
+            if file_path.is_symlink() or not file_path.is_file():
+                continue
+            relative = file_path.relative_to(root).as_posix()
+            scan_path(file_path, relative)
     return result
 
 
@@ -123,7 +152,8 @@ def should_ignore(filepath: str, patterns: list[str]) -> bool:
     basename = Path(filepath).name
     if any(pattern.rstrip("/") == basename for pattern in patterns):
         return True
-    return pathspec.PathSpec.from_lines("gitwildmatch", patterns).match_file(candidate) or pathspec.PathSpec.from_lines("gitwildmatch", patterns).match_file(candidate.lstrip("/"))
+    spec = pathspec.GitIgnoreSpec.from_lines(patterns)
+    return spec.match_file(candidate) or spec.match_file(candidate.lstrip("/"))
 
 
 def scan_file(filepath: str, rules: object, display_root: str | None = None) -> list[dict[str, object]]:

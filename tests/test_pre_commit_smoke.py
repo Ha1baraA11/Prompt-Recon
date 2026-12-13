@@ -32,18 +32,23 @@ class TestPreCommitHook(unittest.TestCase):
 
     def setUp(self):
         """在临时目录创建 Git 仓库并安装 Hook"""
+        self.git_env = {
+            **os.environ,
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_SYSTEM": os.devnull,
+        }
         self.temp_dir = tempfile.mkdtemp(prefix='pr_test_')
         self.repo_dir = os.path.join(self.temp_dir, 'repo')
         os.makedirs(self.repo_dir)
 
-        subprocess.run(['git', 'init'], cwd=self.repo_dir, check=True, capture_output=True)
+        subprocess.run(['git', 'init'], cwd=self.repo_dir, check=True, capture_output=True, env=self.git_env)
         subprocess.run(
             ['git', 'config', 'user.email', 'test@test.com'],
-            cwd=self.repo_dir, check=True, capture_output=True
+            cwd=self.repo_dir, check=True, capture_output=True, env=self.git_env
         )
         subprocess.run(
             ['git', 'config', 'user.name', 'Test User'],
-            cwd=self.repo_dir, check=True, capture_output=True
+            cwd=self.repo_dir, check=True, capture_output=True, env=self.git_env
         )
 
         install_script = os.path.join(REPO_ROOT, 'scripts', 'install_pre_commit_hook.py')
@@ -66,7 +71,7 @@ class TestPreCommitHook(unittest.TestCase):
     def _git_commit(self, msg='test'):
         result = subprocess.run(
             ['git', 'commit', '-m', msg],
-            cwd=self.repo_dir, capture_output=True, text=True
+            cwd=self.repo_dir, capture_output=True, text=True, env=self.git_env
         )
         return result
 
@@ -75,17 +80,17 @@ class TestPreCommitHook(unittest.TestCase):
         safe_content = 'print("hello world")\n'
         with open(os.path.join(self.repo_dir, 'hello.py'), 'w') as f:
             f.write(safe_content)
-        subprocess.run(['git', 'add', 'hello.py'], cwd=self.repo_dir, check=True, capture_output=True)
+        subprocess.run(['git', 'add', 'hello.py'], cwd=self.repo_dir, check=True, capture_output=True, env=self.git_env)
         result = self._git_commit('normal commit')
         self.assertEqual(result.returncode, 0,
                          f"Expected pass, got: {result.stdout}\n{result.stderr}")
 
     # ---- 场景2：暂存泄漏被拦截 ----
     def test_staged_secret_blocked(self):
-        secret_content = 'api_key = "sk-mock-1234567890abcdefghijklmnop"\n'
+        secret_content = 'api_key = "sk-mock-1234567890abcdefghijklmnop"\n'  # promptrecon: allow
         with open(os.path.join(self.repo_dir, 'secret.py'), 'w') as f:
             f.write(secret_content)
-        subprocess.run(['git', 'add', 'secret.py'], cwd=self.repo_dir, check=True, capture_output=True)
+        subprocess.run(['git', 'add', 'secret.py'], cwd=self.repo_dir, check=True, capture_output=True, env=self.git_env)
         result = self._git_commit('add secret')
         self.assertNotEqual(result.returncode, 0,
                             f"Expected blocked, got: {result.stdout}\n{result.stderr}")
@@ -98,16 +103,16 @@ class TestPreCommitHook(unittest.TestCase):
         clean_content = 'x = 1\n'
         with open(os.path.join(self.repo_dir, 'clean.py'), 'w') as f:
             f.write(clean_content)
-        subprocess.run(['git', 'add', 'clean.py'], cwd=self.repo_dir, check=True, capture_output=True)
+        subprocess.run(['git', 'add', 'clean.py'], cwd=self.repo_dir, check=True, capture_output=True, env=self.git_env)
         result1 = self._git_commit('clean commit')
         self.assertEqual(result1.returncode, 0)
 
-        dirty_content = 'api_key = "sk-pretend-not-staged"\n'
+        dirty_content = 'api_key = "sk-pretend-not-staged"\n'  # promptrecon: allow
         with open(os.path.join(self.repo_dir, 'dirty.py'), 'w') as f:
             f.write(dirty_content)
         result2 = subprocess.run(
             ['git', 'commit', '-m', 'verify hook', '--allow-empty'],
-            cwd=self.repo_dir, capture_output=True, text=True
+            cwd=self.repo_dir, capture_output=True, text=True, env=self.git_env
         )
         self.assertEqual(result2.returncode, 0,
                          f"dirty.py is untracked; hook should only scan staged blob. "
@@ -115,10 +120,10 @@ class TestPreCommitHook(unittest.TestCase):
 
     # ---- 场景4：.env 文件被扫描 ----
     def test_env_file_scanned(self):
-        env_content = 'api_key = "sk-mock-1234567890abcdefghijklmnop"\n'
+        env_content = 'api_key = "sk-mock-1234567890abcdefghijklmnop"\n'  # promptrecon: allow
         with open(os.path.join(self.repo_dir, '.env'), 'w') as f:
             f.write(env_content)
-        subprocess.run(['git', 'add', '.env'], cwd=self.repo_dir, check=True, capture_output=True)
+        subprocess.run(['git', 'add', '.env'], cwd=self.repo_dir, check=True, capture_output=True, env=self.git_env)
         result = self._git_commit('add env')
         self.assertNotEqual(result.returncode, 0,
                             f"Expected blocked, got: {result.stdout}\n{result.stderr}")
@@ -133,7 +138,7 @@ class TestPreCommitHook(unittest.TestCase):
         try:
             secret_file = os.path.join(external_dir, 'api.py')
             with open(secret_file, 'w') as f:
-                f.write('api_key = "sk-mock-1234567890abcdefghijklmnop"\n')
+                f.write('api_key = "sk-mock-1234567890abcdefghijklmnop"\n')  # promptrecon: allow
             findings = scan_file(secret_file, rules, display_root=external_dir)
             self.assertGreater(len(findings), 0,
                               f"scan_file on external file should find secret, got: {findings}")
@@ -150,13 +155,13 @@ class TestPreCommitHook(unittest.TestCase):
             os.makedirs(git_dir)
             secret_in_git = os.path.join(git_dir, 'config.py')
             with open(secret_in_git, 'w') as f:
-                f.write('api_key = "sk-git-secret"\n')
+                f.write('api_key = "sk-git-secret"\n')  # promptrecon: allow
 
             venv_dir = os.path.join(test_dir, 'venv')
             os.makedirs(venv_dir)
             secret_in_venv = os.path.join(venv_dir, 'activate.py')
             with open(secret_in_venv, 'w') as f:
-                f.write('api_key = "sk-venv-secret"\n')
+                f.write('api_key = "sk-venv-secret"\n')  # promptrecon: allow
 
             normal_file = os.path.join(test_dir, 'main.py')
             with open(normal_file, 'w') as f:
@@ -200,11 +205,11 @@ class TestPreCommitHook(unittest.TestCase):
             nested_dir = os.path.join(external_dir, 'ignored_dir', 'nested')
             os.makedirs(nested_dir)
             with open(os.path.join(nested_dir, 'secret.py'), 'w') as f:
-                f.write('api_key = "sk-deep-secret"\n')
+                f.write('api_key = "sk-deep-secret"\n')  # promptrecon: allow
 
             # 放一个正常文件
             with open(os.path.join(external_dir, 'main.py'), 'w') as f:
-                f.write('api_key = "sk-visible"\n')
+                f.write('api_key = "sk-visible"\n')  # promptrecon: allow
 
             result = subprocess.run(
                 [sys.executable, '-m', 'promptrecon', 'scan', '-d', external_dir],

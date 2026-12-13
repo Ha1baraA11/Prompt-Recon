@@ -141,3 +141,111 @@ def test_scan_worktree_filters_files_and_baseline(tmp_path: Path):
     )
     assert not baseline_result.findings
     assert baseline_result.suppressed_findings
+
+
+def test_cli_rejects_nonexistent_scan_target(tmp_path: Path):
+    target = tmp_path / "missing"
+    result = subprocess.run(
+        [sys.executable, "-m", "promptrecon", "scan", str(target)],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 2
+    assert f"scan target does not exist: {target}" in result.stderr
+
+
+def test_scan_single_file_and_loads_parent_config(tmp_path: Path):
+    config = tmp_path / ".promptrecon.toml"
+    config.write_text(
+        '''[scan]
+exclude = ["clean.py", "secret.py"]
+
+[[rule]]
+id = "cfg_rule"
+description = "test custom rule"
+pattern = "CUSTOM_[A-Z0-9]{8}"
+severity = "high"
+'''
+    )
+    clean_file = tmp_path / "clean.py"
+    clean_file.write_text("value = 1\n")
+    clean = subprocess.run(
+        [sys.executable, "-m", "promptrecon", "scan", str(clean_file)],
+        capture_output=True,
+        text=True,
+    )
+    assert clean.returncode == 0
+    assert "Scanned 1 file(s)" in clean.stdout
+
+    secret_file = tmp_path / "secret.py"
+    secret_file.write_text('token = "CUSTOM_ABCDEFGH"\n')  # promptrecon: allow
+    secret = subprocess.run(
+        [sys.executable, "-m", "promptrecon", "scan", str(secret_file)],
+        capture_output=True,
+        text=True,
+    )
+    assert secret.returncode == 1
+    assert "cfg_rule" in secret.stdout
+    assert "secret.py" in secret.stdout
+
+    result = scan_worktree(
+        ScanOptions(clean_file), builtin_rules(), build_ignore_spec(tmp_path, ["clean.py"])
+    )
+    assert result.scanned_files == 1
+
+
+def test_unreadable_single_file_is_an_incomplete_scan(tmp_path: Path):
+    source = tmp_path / "unreadable.py"
+    source.write_text("value = 1\n")
+    source.chmod(0)
+    try:
+        try:
+            source.read_bytes()
+        except PermissionError:
+            pass
+        else:
+            pytest.skip("chmod 000 is readable for this user")
+
+        scan = scan_worktree(
+            ScanOptions(source), builtin_rules(), build_ignore_spec(tmp_path, ())
+        )
+        assert scan.errors
+
+        cli = subprocess.run(
+            [sys.executable, "-m", "promptrecon", "scan", str(source)],
+            capture_output=True,
+            text=True,
+        )
+        assert cli.returncode == 2
+        assert "cannot read unreadable.py" in cli.stderr
+        assert "No new secrets found." not in cli.stdout
+    finally:
+        source.chmod(0o600)
+
+
+def test_scan_worktree_prunes_ignored_directories(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    ignored = tmp_path / "ignored_dir"
+    nested = ignored / "nested"
+    nested.mkdir(parents=True)
+    secret_file = nested / "secret.py"
+    secret_file.write_text('api_key = "sk-proj-abcdefghijklmnopqrstuvwxyz123456"\n')  # promptrecon: allow
+    (tmp_path / ".promptignore").write_text("ignored_dir/\n")
+    (tmp_path / "visible.py").write_text("value = 1\n")
+
+    original_is_file = Path.is_file
+    checked_ignored_paths: list[Path] = []
+
+    def record_ignored_is_file(path: Path) -> bool:
+        try:
+            path.relative_to(ignored)
+        except ValueError:
+            return original_is_file(path)
+        checked_ignored_paths.append(path)
+        return original_is_file(path)
+
+    monkeypatch.setattr(Path, "is_file", record_ignored_is_file)
+    result = scan_worktree(
+        ScanOptions(tmp_path), builtin_rules(), build_ignore_spec(tmp_path, ())
+    )
+    assert not checked_ignored_paths
+    assert not result.findings
