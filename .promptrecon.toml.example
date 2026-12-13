@@ -1,11 +1,18 @@
-[scan]
-max_file_size = 2097152
-exclude = ["docs/generated/", "fixtures/known-fake-secrets/"]
-disable_rules = []
+# Prompt-Recon configuration.
+# See the Prompt-Recon documentation for scan and rule options.
 
-[[rule]]
-id = "internal_token"
-description = "Internal service token"
-pattern = "\\bint_[A-Za-z0-9]{24,}\\b"
-severity = "high"
-confidence = 0.9
+[scan]
+# Paths and patterns to exclude from scanning.
+exclude = []
+# Rule IDs to disable, including built-in and custom rules.
+disable_rules = []
+# Maximum file size in bytes for a file to be scanned.
+max_file_size = 2097152
+
+# Add a custom data-only rule by uncommenting and editing this example.
+# [[rule]]
+# id = "internal_token"
+# description = "Internal service token"
+# pattern = "\bint_[A-Za-z0-9]{24,}\b"
+# severity = "high"
+# confidence = 0.9

@@ -5,8 +5,15 @@
 <h1 align="center">Prompt-Recon</h1>
 
 <p align="center">
-  <strong>面向个人仓库和小团队的离线 secrets 扫描器</strong><br>
-  检查工作树、暂存 blob 和本地可达的 Git 历史，不向任何地方发送候选内容。
+  <strong>面向开发者与 AI 辅助开发工作流的离线凭据泄漏扫描工具</strong><br>
+  检查工作树、暂存 blob 和本地可达的 Git 历史，不会发送候选内容。
+</p>
+
+<p align="center">
+  <a href="https://github.com/Ha1baraA11/Prompt-Recon/actions/workflows/ci.yml"><img src="https://github.com/Ha1baraA11/Prompt-Recon/actions/workflows/ci.yml/badge.svg" alt="CI 状态"></a>
+  <a href="https://pypi.org/project/promptrecon/"><img src="https://img.shields.io/pypi/v/promptrecon" alt="PyPI 版本"></a>
+  <img src="https://img.shields.io/badge/python-3.10--3.15-blue" alt="Python 3.10 至 3.15">
+  <img src="https://img.shields.io/badge/license-MIT-green" alt="MIT 许可证">
 </p>
 
 <p align="center">
@@ -15,16 +22,19 @@
 
 ---
 
+Prompt-Recon 是面向源代码与 AI 辅助开发工作流的离线优先凭据扫描器。它可以扫描本地文件、暂存 Git blob 和本地可达的 Git 历史。候选内容只留在本机；控制台和机器可读报告会对命中值脱敏，baseline 只保存指纹。
+
 ## 功能
 
-- 扫描文件、暂存 blob 和 Git 历史，不 checkout 旧版本。
-- 内置 AWS、GitHub、GitLab、OpenAI、Anthropic、Hugging Face、Slack、Stripe、npm、PyPI、Google API、私钥、JWT、数据库 URL 和通用凭证赋值规则。
-- 控制台和机器报告始终脱敏；baseline 只保存指纹。
-- 支持 `.gitignore`、`.promptignore`、TOML 配置、行内 allow 标记，以及 SARIF、JSONL、CSV、Markdown 报告。
+- 扫描工作树、单个文件、暂存内容和本地可达的 Git 历史，无需 checkout 旧版本。
+- 内置 34 条离线规则。运行 `promptrecon rules list` 查看规则 ID 和描述。
+- 支持 `.gitignore`、`.promptignore`、TOML 配置、声明式自定义规则、行内 allow 标记和仅含指纹的 baseline。
+- 输出控制台、JSON、JSONL、CSV、Markdown 和 SARIF 2.1.0 报告，并对命中值脱敏。
+- 对符合条件的单行 Python 字符串赋值提供基于 AST 校验、默认预览的安全修复。
 
 ## 要求
 
-- Python 3.10–3.13
+- Python 3.10–3.15
 - 暂存区和历史扫描需要 Git
 
 ## 安装
@@ -33,60 +43,171 @@
 python -m pip install promptrecon
 ```
 
-本地开发：
+## 快速开始
 
 ```bash
-python -m pip install -e ".[dev]"
-```
+# 创建初始配置、检查本地环境并查看规则
+promptrecon init
+promptrecon doctor
+promptrecon rules list
 
-## 使用
-
-```bash
+# 扫描仓库或单个文件
 promptrecon scan .
+promptrecon scan path/to/file.py
+
+# 扫描暂存内容，或指定 ref 可达的历史
 promptrecon scan --staged
-promptrecon scan --history
+promptrecon scan --history --ref main
+
+# 过滤报告并设置触发失败的严重级别
+promptrecon scan . --min-severity high
+promptrecon scan . --fail-on high
+
+# 将报告写入文件，或将机器可读报告输出到标准输出
+promptrecon scan . --format json --output -
+promptrecon scan . --format jsonl --output results.jsonl
+promptrecon scan . --format csv --output results.csv
+promptrecon scan . --format markdown --output results.md
 promptrecon scan . --format sarif --output results.sarif
+
+# 选择简洁或诊断输出；查看已安装版本
+promptrecon scan . --quiet
+promptrecon scan . --verbose
+promptrecon --version
 ```
 
-支持 `console`、`jsonl`、`csv`、`markdown` 和 `sarif`。退出码：`0` 表示没有新的未纳入 baseline 的命中，`1` 表示仍有命中，`2` 表示配置、Git 或运行错误。
+`--format` 支持 `console`、`json`、`jsonl`、`csv`、`markdown` 和 `sarif`。机器可读格式需要 `--output`；使用 `--output -` 可将报告写到标准输出。`--min-severity` 会在报告和退出状态判断前过滤命中。`--fail-on` 会在出现该级别或更高级别的命中时返回退出码 1；未指定时，任何报告中的命中都会返回 1。
 
-## Baseline 与配置
+### 退出码
+
+| 代码 | 含义 |
+| --- | --- |
+| `0` | 扫描完成，且没有达到所选 `--fail-on` 阈值的阻断命中。 |
+| `1` | 一个或多个已报告命中达到 `--fail-on` 阈值；未指定阈值时，任何已报告命中都会返回 1。 |
+| `2` | 扫描无法完成，包括目标不存在、文件或目录不可读、配置或 baseline 无效，以及 Git 或运行时错误。 |
+
+## Baseline
+
+Baseline 可以跟踪已经审查的命中，而无需保存命中值。每个条目都是一个指纹。创建、更新和清理操作会先写入临时文件，再以原子替换方式更新 baseline。
 
 ```bash
 promptrecon baseline create .
-promptrecon baseline audit
 promptrecon baseline update .
+promptrecon baseline audit .
+promptrecon baseline prune .
+promptrecon baseline diff .
 ```
 
-Baseline 不保存秘密正文；已有文件必须显式指定 `--force` 才能覆盖。复制 `.promptrecon.toml.example` 为 `.promptrecon.toml`，即可配置排除路径和数据化自定义规则。可使用 `# promptrecon: allow` 或 `# promptrecon: allow-next-line` 标记有意接受的命中。
+- `create` 为当前命中写入指纹。如果文件已存在，必须指定 `--force` 才能覆盖。
+- `update` 保留仍然有效的指纹、加入新命中并移除过期条目。baseline 不存在时会创建它。
+- `audit` 报告有效、过期和新增命中的数量；存在新命中时返回 1。
+- `prune` 移除过期条目，同时让新发现的命中继续保持未纳入 baseline。
+- `diff` 报告有效、过期和新增指纹的差异，不会修改 baseline。
 
-## Git Hook
+默认文件是 `.promptrecon.baseline.json`；可用 `--baseline path/to/baseline.json` 指定其他路径。Baseline 命令也可以通过 `--staged` 或 `--history --ref main` 扫描暂存内容或 Git 历史。
 
-```bash
-promptrecon hook install
-promptrecon hook run
-promptrecon hook uninstall
+## 配置
+
+运行 `promptrecon init` 创建 `.promptrecon.toml`。初始配置和 [`.promptrecon.toml.example`](./.promptrecon.toml.example) 展示默认设置。也可以从以下完整配置开始：
+
+```toml
+[scan]
+# 使用 Git-ignore 风格语法排除路径和匹配项。
+exclude = ["vendor/", "generated/**"]
+# 要停用的内置或自定义规则 ID。
+disable_rules = []
+# 单个文件的最大扫描字节数。默认值为 2097152（2 MiB）。
+max_file_size = 2097152
+
+# 可以添加一条或多条仅含数据的自定义规则。
+[[rule]]
+id = "internal_token"
+description = "Internal service token"
+pattern = "\\bint_[A-Za-z0-9]{24,}\\b"
+severity = "high"
+confidence = 0.9
+# 可选：包含待脱敏和生成指纹的值的捕获组编号。
+# secret_group = 1
 ```
 
-安装时不会静默覆盖已有的第三方 hook，hook 只扫描暂存内容。
+`exclude` 和 `disable_rules` 均为字符串列表；`max_file_size` 必须是正整数。每个 `[[rule]]` 都必须提供 `id`、`description` 和有效正则表达式 `pattern`；`severity` 可选 `low`、`medium`、`high` 或 `critical`，`confidence` 为可选项。自定义规则是声明式 TOML，不会执行 Python 代码。扫描也会遵循 `.gitignore` 和 `.promptignore`。
 
-## 安全修复预览
+## 内置规则
+
+34 条离线内置规则涵盖 AI 服务商、Git 托管平台、云与基础设施、数据库、消息与部署服务，以及配置和源代码格式。检测对象包括服务凭据、私钥、JWT、含凭据的数据库 URL、Webhook、通用凭据赋值和高熵候选值。运行 `promptrecon rules list` 可查看完整的当前规则列表，也可以添加 `--format json` 获取机器可读的规则信息。
+
+## 处理误报
+
+- 在命中行添加 `# promptrecon: allow`，或在前一行添加 `# promptrecon: allow-next-line`，以接受有意保留的字面量。
+- 使用 Git-ignore 风格语法将路径或匹配项加入 `.promptignore`，从扫描中排除。
+- 当某条规则不适合当前仓库时，可将它的 ID 加入 `[scan].disable_rules`。
+- 使用 `promptrecon baseline create` 或 `update` 记录已审查的命中；baseline 只包含指纹，不含凭据文本。
+
+## 安全修复 Python 代码
+
+`promptrecon patch` 默认只预览建议变更，不会写入文件。它只处理值为字符串字面量的单行 Python 赋值。请先检查差异，再决定是否添加 `--apply`：
 
 ```bash
 promptrecon patch settings.py --line 12 --env-var SERVICE_TOKEN
 promptrecon patch settings.py --line 12 --env-var SERVICE_TOKEN --apply
 ```
 
-默认只显示脱敏预览，只有明确指定 `--apply` 才会原子写入，绝不生成包含真实秘密的修复文件。
+写入前，`--apply` 会通过 `ast.parse` 和 `compile` 校验结果。需要时，修复器会在 shebang、编码声明、模块文档字符串和 `__future__` 导入之后安全插入模块级 `import os`。它以原子方式写入，同时保留文件权限和原有换行符。替换内容不会复制原始值。
 
-## 开发
+## GitHub Actions 与 SARIF
 
-```bash
-python -m pytest
-ruff check .
-python -m mypy promptrecon
-python -m build
+以下工作流会在 push 和 pull request 时扫描、生成 SARIF 报告，并上传到 GitHub code scanning。扫描发现问题时返回 1，上传步骤仍会运行并提交报告。
+
+```yaml
+name: Prompt-Recon
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: python -m pip install promptrecon
+      - name: Scan and create SARIF report
+        run: promptrecon scan . --format sarif --output promptrecon.sarif
+      - name: Upload SARIF to GitHub code scanning
+        if: always() && hashFiles('promptrecon.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: promptrecon.sarif
 ```
+
+## 范围与限制
+
+Prompt-Recon 仅在本地离线运行：不会将候选值发送给服务，也不会通过网络验证凭据是否有效。检测依赖本地模式和启发式规则，因此可能漏掉特殊或经过转换的凭据，也可能需要人工复核部分命中。自动 AST 修复仅支持单行 Python 字符串字面量赋值，不会重写多行表达式或其他语言。
+
+## 项目结构
+
+| 路径 | 用途 |
+| --- | --- |
+| `promptrecon/core.py` | 工作树扫描、忽略规则和文件保护 |
+| `promptrecon/git.py` | 暂存 blob 与可达历史扫描 |
+| `promptrecon/reporters.py` | 控制台、JSON、JSONL、CSV、Markdown 和 SARIF 输出 |
+| `promptrecon/remediation.py` | 预览优先的 AST Python 修复 |
+| `promptrecon/baseline.py` | 仅含指纹的 baseline 生命周期 |
+| `promptrecon/config.py` | TOML 设置与自定义规则 |
+| `promptrecon/rules/` | TOML 内置规则目录和规则加载器 |
+| `promptrecon/cli.py` | 命令行接口 |
+| `tests/` | 单元和集成测试 |
+
+## 贡献与安全
+
+开发环境和贡献指南见 [CONTRIBUTING.md](./CONTRIBUTING.md)；支持版本和私密漏洞报告方式见 [SECURITY.md](./SECURITY.md)。
 
 ## 许可证
 

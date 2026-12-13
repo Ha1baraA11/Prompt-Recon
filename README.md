@@ -5,8 +5,15 @@
 <h1 align="center">Prompt-Recon</h1>
 
 <p align="center">
-  <strong>Offline secrets scanning for personal repositories and small teams</strong><br>
+  <strong>Offline Secret Detection for Developers and AI-Assisted Workflows</strong><br>
   Inspect worktrees, staged blobs, and reachable Git history without sending candidates anywhere.
+</p>
+
+<p align="center">
+  <a href="https://github.com/Ha1baraA11/Prompt-Recon/actions/workflows/ci.yml"><img src="https://github.com/Ha1baraA11/Prompt-Recon/actions/workflows/ci.yml/badge.svg" alt="CI status"></a>
+  <a href="https://pypi.org/project/promptrecon/"><img src="https://img.shields.io/pypi/v/promptrecon" alt="PyPI version"></a>
+  <img src="https://img.shields.io/badge/python-3.10--3.15-blue" alt="Python 3.10 to 3.15">
+  <img src="https://img.shields.io/badge/license-MIT-green" alt="MIT license">
 </p>
 
 <p align="center">
@@ -15,104 +22,192 @@
 
 ---
 
-## What it does
+Prompt-Recon is an offline-first secret scanner for source code and AI-assisted development workflows. It scans local files, staged Git blobs, and reachable Git history. Candidate values stay on your machine; console and machine-readable reports redact matches, and baselines store fingerprints only.
 
-- Scans files, staged blobs, and Git history without checking out old revisions.
-- Ships rules for AWS, GitHub, GitLab, OpenAI, Anthropic, Hugging Face, Slack, Stripe, npm, PyPI, Google API, private keys, JWTs, database URLs, and generic credential assignments.
-- Redacts matched values in console output and machine reports; baselines store fingerprints only.
-- Supports `.gitignore`, `.promptignore`, TOML configuration, inline allow markers, SARIF, JSONL, CSV, and Markdown reports.
+## Features
+
+- Scans worktrees, individual files, staged content, and reachable local Git history without checking out old revisions.
+- Includes 34 offline built-in rules. Run `promptrecon rules list` for their IDs and descriptions.
+- Supports `.gitignore`, `.promptignore`, TOML configuration, custom data-only rules, inline allow markers, and fingerprint-only baselines.
+- Writes console, JSON, JSONL, CSV, Markdown, and SARIF 2.1.0 reports with redacted match values.
+- Provides AST-checked, preview-first remediation for eligible single-line Python string assignments.
 
 ## Requirements
 
-- Python 3.10–3.13
+- Python 3.10–3.15
 - Git for staged and history scans
 
-## Installation
+## Install
 
 ```bash
 python -m pip install promptrecon
 ```
 
-For local development:
+## Quick start
 
 ```bash
-python -m pip install -e ".[dev]"
-```
+# Create a starter configuration, check the local setup, and inspect the rules
+promptrecon init
+promptrecon doctor
+promptrecon rules list
 
-## Usage
-
-```bash
-# Scan the working tree
+# Scan a repository or a single file
 promptrecon scan .
+promptrecon scan path/to/file.py
 
-# Scan only staged Git blobs before a commit
+# Scan staged content or history reachable from a ref
 promptrecon scan --staged
+promptrecon scan --history --ref main
 
-# Scan reachable local Git history
-promptrecon scan --history
+# Filter the report and set the severity that makes the command fail
+promptrecon scan . --min-severity high
+promptrecon scan . --fail-on high
 
-# Select a report format and output file
-promptrecon scan . --format sarif --output results.sarif
+# Write reports to a file, or stream a machine-readable report to stdout
+promptrecon scan . --format json --output -
 promptrecon scan . --format jsonl --output results.jsonl
+promptrecon scan . --format csv --output results.csv
+promptrecon scan . --format markdown --output results.md
+promptrecon scan . --format sarif --output results.sarif
+
+# Choose concise or diagnostic console output; print the installed version
+promptrecon scan . --quiet
+promptrecon scan . --verbose
+promptrecon --version
 ```
 
-Supported formats are `console`, `jsonl`, `csv`, `markdown`, and `sarif`. Exit codes are `0` when no new un-baselined finding remains, `1` when findings remain, and `2` for configuration, Git, or runtime errors.
+The supported `--format` values are `console`, `json`, `jsonl`, `csv`, `markdown`, and `sarif`. Machine-readable formats require `--output`; use `--output -` to write the report to standard output. `--min-severity` filters findings before they are reported and considered for the exit status. `--fail-on` makes findings at that severity or higher return exit code 1; without it, any reported finding returns 1.
 
-## Baseline and configuration
+### Exit codes
 
-Baselines suppress findings that have been reviewed without storing secret text:
+| Code | Meaning |
+| --- | --- |
+| `0` | Scan completed with no findings that block the selected `--fail-on` threshold. |
+| `1` | One or more reported findings meet the `--fail-on` threshold; without a threshold, any reported finding returns 1. |
+| `2` | Scan could not complete, including a missing target, unreadable file or directory, invalid config or baseline, or Git/runtime error. |
+
+## Baselines
+
+Baselines let a team track reviewed findings without storing their values. Each entry is a fingerprint. The create, update, and prune operations write through a temporary file and atomically replace the baseline.
 
 ```bash
 promptrecon baseline create .
-promptrecon baseline audit
 promptrecon baseline update .
+promptrecon baseline audit .
+promptrecon baseline prune .
+promptrecon baseline diff .
 ```
 
-Creation refuses to overwrite an existing baseline unless `--force` is supplied. Copy `.promptrecon.toml.example` to `.promptrecon.toml` to configure exclusions and data-only custom rules. Python rule plugins and `--rules-dir` remain only as deprecated compatibility paths.
+- `create` writes fingerprints for current findings. It refuses to overwrite an existing file unless `--force` is supplied.
+- `update` retains fingerprints that are still present, adds new findings, and removes stale entries. If no baseline exists, it creates one.
+- `audit` reports active, stale, and new findings; it returns 1 when new findings are present.
+- `prune` removes stale entries while leaving newly discovered findings unbaselined.
+- `diff` reports the active, stale, and new fingerprint delta without modifying the baseline.
 
-Use `# promptrecon: allow` on a finding line or `# promptrecon: allow-next-line` on the preceding line for deliberate exceptions.
+The default path is `.promptrecon.baseline.json`; select another with `--baseline path/to/baseline.json`. Baseline commands can also scan staged content or Git history using `--staged` or `--history --ref main`.
 
-## Git hooks
+## Configuration
 
-```bash
-promptrecon hook install
-promptrecon hook run
-promptrecon hook uninstall
+Run `promptrecon init` to create `.promptrecon.toml`. The starter file and [`.promptrecon.toml.example`](./.promptrecon.toml.example) show the default settings. Copy the example or start with this complete configuration:
+
+```toml
+[scan]
+# Git-ignore-style paths and patterns to exclude from scans.
+exclude = ["vendor/", "generated/**"]
+# Built-in or custom rule IDs to disable.
+disable_rules = []
+# Maximum file size to scan, in bytes. The default is 2097152 (2 MiB).
+max_file_size = 2097152
+
+# Add one or more data-only custom rules.
+[[rule]]
+id = "internal_token"
+description = "Internal service token"
+pattern = "\\bint_[A-Za-z0-9]{24,}\\b"
+severity = "high"
+confidence = 0.9
+# Optional capture group that contains the value to redact and fingerprint.
+# secret_group = 1
 ```
 
-Installation refuses to silently replace an existing third-party hook. The hook scans staged content, not unrelated unstaged edits. A `.pre-commit-hooks.yaml` entry is included for pre-commit users.
+`exclude` and `disable_rules` are lists of strings. `max_file_size` must be a positive integer. Each `[[rule]]` requires `id`, `description`, and a valid regular-expression `pattern`; `severity` can be `low`, `medium`, `high`, or `critical`, and `confidence` is optional. Custom rules are declarative TOML and do not execute Python code. `.gitignore` and `.promptignore` patterns are also honored.
 
-## Safe patch preview
+## Built-in rules
 
-Patch is limited to safely located Python string assignments. It shows a redacted preview by default and writes only when `--apply` is explicit:
+The 34 built-in offline rules cover AI providers, Git hosting, cloud and infrastructure, databases, messaging and deployment services, and configuration or source formats. They include provider credentials, private keys, JWTs, credential-bearing database URLs, webhooks, generic credential assignments, and high-entropy candidates. Run `promptrecon rules list` for the complete current list and use `--format json` for machine-readable rule metadata.
+
+## Handling false positives
+
+- Add `# promptrecon: allow` to the finding line, or `# promptrecon: allow-next-line` to the preceding line, for an intentional literal.
+- Add paths or patterns to `.promptignore` to exclude them using Git-ignore-style syntax.
+- Add a rule ID to `[scan].disable_rules` when a rule is not appropriate for the repository.
+- Review and baseline accepted findings with `promptrecon baseline create` or `update`; the baseline contains fingerprints, not secret text.
+
+## Safe Python remediation
+
+`promptrecon patch` previews a proposed change and does not write by default. It handles only a single-line Python assignment whose value is a string literal. Review the diff before adding `--apply`:
 
 ```bash
 promptrecon patch settings.py --line 12 --env-var SERVICE_TOKEN
 promptrecon patch settings.py --line 12 --env-var SERVICE_TOKEN --apply
 ```
 
-Prompt-Recon never creates a remediated file containing the real secret.
+Before writing, `--apply` validates the result with `ast.parse` and `compile`. When needed, the patcher inserts a module-level `import os` after a shebang, encoding declaration, module docstring, and any `__future__` imports. It writes atomically while preserving file permissions and existing line endings. The patcher does not copy the original value into the replacement.
 
-## Development
+## GitHub Actions and SARIF
 
-```bash
-python -m pytest
-ruff check .
-python -m mypy promptrecon
-python -m build
-python -m promptrecon --help
+This workflow scans on pushes and pull requests, writes a SARIF report, and uploads it to GitHub code scanning. The upload step runs after findings so the report is still available when the scan returns 1.
+
+```yaml
+name: Prompt-Recon
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: python -m pip install promptrecon
+      - name: Scan and create SARIF report
+        run: promptrecon scan . --format sarif --output promptrecon.sarif
+      - name: Upload SARIF to GitHub code scanning
+        if: always() && hashFiles('promptrecon.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: promptrecon.sarif
 ```
 
-## Files
+## Scope and limitations
+
+Prompt-Recon is offline-only: it does not send candidate values to a service and does not verify whether a credential is valid over the network. Detection is based on local patterns and heuristics, so unusual or transformed credentials may be missed and some matches may need review. The automatic AST patch is limited to single-line Python string-literal assignments; it does not rewrite multiline expressions or other languages.
+
+## Project layout
 
 | Path | Purpose |
 | --- | --- |
-| `promptrecon/core.py` | Worktree scanning and file guards |
-| `promptrecon/git.py` | Staged and history blob access |
-| `promptrecon/rules/` | Built-in detection rules |
-| `promptrecon/baseline.py` | Fingerprint-only baseline handling |
-| `promptrecon/cli.py` | CLI and report formats |
+| `promptrecon/core.py` | Worktree scanning, ignores, and file guards |
+| `promptrecon/git.py` | Staged blob and reachable history scanning |
+| `promptrecon/reporters.py` | Console, JSON, JSONL, CSV, Markdown, and SARIF output |
+| `promptrecon/remediation.py` | Preview-first AST-based Python patching |
+| `promptrecon/baseline.py` | Fingerprint-only baseline lifecycle |
+| `promptrecon/config.py` | TOML settings and custom rules |
+| `promptrecon/rules/` | Built-in TOML catalogs and rule loading |
+| `promptrecon/cli.py` | Command-line interface |
 | `tests/` | Unit and integration tests |
+
+## Contributing and security
+
+See [CONTRIBUTING.md](./CONTRIBUTING.md) for development setup and [SECURITY.md](./SECURITY.md) for private vulnerability reporting and supported versions.
 
 ## License
 
