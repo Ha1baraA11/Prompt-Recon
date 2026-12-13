@@ -16,6 +16,7 @@ from pathlib import Path
 
 from rich.console import Console
 from rich.table import Table
+from rich.text import Text
 
 from . import __version__
 from .baseline import BaselineScope, compare_baseline, load_baseline, write_baseline, write_baseline_entries
@@ -374,15 +375,15 @@ def cmd_rules_list(args: argparse.Namespace) -> int:
 
     table = Table()
     for heading in ("ID", "Severity", "Confidence", "Source", "Status", "Description"):
-        table.add_column(heading)
+        table.add_column(heading, overflow="fold" if heading == "Description" else "ellipsis")
     for rule, source, enabled in rules:
         table.add_row(
-            rule.id,
-            rule.severity.value,
-            f"{rule.confidence:g}",
-            source,
-            "enabled" if enabled else "disabled",
-            rule.description,
+            Text(rule.id),
+            Text(rule.severity.value),
+            Text(f"{rule.confidence:g}"),
+            Text(source),
+            Text("enabled" if enabled else "disabled"),
+            Text(rule.description),
         )
     Console(file=sys.stdout).print(table)
     return 0

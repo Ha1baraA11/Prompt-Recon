@@ -1,4 +1,5 @@
 import argparse
+import io
 import json
 import os
 import stat
@@ -6,8 +7,10 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from urllib.parse import quote
 
 import pytest
+from rich.console import Console
 
 import promptrecon.baseline as baseline_module
 import promptrecon.cli as cli_module
@@ -33,6 +36,7 @@ from promptrecon.core import (
     should_ignore,
 )
 from promptrecon.models import Finding, Rule, ScanOptions, ScanResult, Severity
+from promptrecon.reporters import format_json, format_jsonl, format_sarif, render_console, render_report
 from promptrecon.rules.defaults import builtin_rules
 
 
@@ -52,6 +56,49 @@ def test_baseline_contains_fingerprints_only(tmp_path: Path):
     assert payload["entries"] == [finding.fingerprint]
     assert "secret-value" not in path.read_text()  # promptrecon: allow
     assert load_baseline(path).contains(finding)
+
+
+def test_special_finding_path_is_literal_in_console_and_encoded_only_in_sarif():
+    path = "dir/[red]file #1 %25 中文.py"
+    finding = Finding("demo_rule", path, 3, Severity.HIGH, 1.0, "[REDACTED]", "a" * 64)
+    result = ScanResult(findings=[finding])
+    console_output = io.StringIO()
+
+    render_console(result, console=Console(file=console_output, color_system=None, width=180))
+
+    assert path in console_output.getvalue()
+    sarif_path = json.loads(format_sarif(result))["runs"][0]["results"][0]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
+    assert sarif_path == quote(path, safe="/-._~")
+    json_path = json.loads(format_json(result))["findings"][0]["path"]
+    jsonl_path = json.loads(format_jsonl(result).splitlines()[0])["path"]
+    assert json_path == path
+    assert jsonl_path == path
+
+
+def test_render_report_refuses_symlinks_hardlinks_and_special_files(tmp_path: Path):
+    result = ScanResult()
+    outside = tmp_path / "outside.json"
+    outside.write_text("keep\n", encoding="utf-8", newline="\n")
+    linked = tmp_path / "hardlink.json"
+    try:
+        os.link(outside, linked)
+    except (NotImplementedError, OSError):
+        linked = None
+    if linked is not None:
+        with pytest.raises(ValueError, match="refusing to overwrite"):
+            render_report(result, "json", str(linked))
+        assert outside.read_text(encoding="utf-8") == "keep\n"
+    if os.name != "nt":
+        dangling = tmp_path / "dangling.json"
+        dangling.symlink_to(tmp_path / "missing.json")
+        with pytest.raises(ValueError, match="refusing to overwrite"):
+            render_report(result, "json", str(dangling))
+        assert dangling.is_symlink()
+        fifo = tmp_path / "pipe.json"
+        os.mkfifo(fifo)
+        with pytest.raises(ValueError, match="refusing to overwrite"):
+            render_report(result, "json", str(fifo))
+        assert stat.S_ISFIFO(fifo.lstat().st_mode)
 
 
 def test_v1_baseline_loads_and_writes_as_v2_with_relative_scope(tmp_path: Path):

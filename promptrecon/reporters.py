@@ -12,9 +12,11 @@ import sys
 import tempfile
 from collections.abc import Iterable
 from pathlib import Path
+from urllib.parse import quote
 
 from rich.console import Console
 from rich.table import Table
+from rich.text import Text
 
 from . import __version__
 from .models import Rule, ScanResult, Severity
@@ -316,7 +318,7 @@ def format_sarif(result: ScanResult, *, rules: Iterable[Rule] | None = None) -> 
                 "locations": [
                     {
                         "physicalLocation": {
-                            "artifactLocation": {"uri": finding.path},
+                            "artifactLocation": {"uri": quote(finding.path, safe="/-._~")},
                             "region": {"startLine": finding.line},
                         }
                     }
@@ -370,12 +372,12 @@ def render_console(result: ScanResult, *, console: Console | None = None, quiet:
             table.add_column(column)
         for finding in result.findings:
             table.add_row(
-                finding.severity.value,
-                finding.rule_id,
-                finding.path,
-                str(finding.line),
-                finding.redacted,
-                finding.source,
+                Text(finding.severity.value),
+                Text(finding.rule_id),
+                Text(finding.path),
+                Text(str(finding.line)),
+                Text(finding.redacted),
+                Text(finding.source),
             )
         console.print(table)
     summary = (
@@ -426,18 +428,22 @@ def render_report(
         protected_paths = tuple(protected_paths)
         always_protected_paths = tuple(always_protected_paths)
         protected_roots = tuple(protected_roots)
-        destination_resolved = destination.resolve()
         destination_exists = False
         destination_stat: os.stat_result | None = None
         try:
-            destination_stat = destination.stat()
+            destination_stat = destination.lstat()
             destination_exists = True
         except OSError:
             pass
-        destination_is_symlink = destination.is_symlink()
+        if destination_exists and destination_stat is not None:
+            if stat.S_ISLNK(destination_stat.st_mode):
+                raise ValueError(f"refusing to overwrite protected input/state file: {destination}")
+            if stat.S_ISDIR(destination_stat.st_mode):
+                raise ValueError(f"report output path is a directory: {destination}")
+            if not stat.S_ISREG(destination_stat.st_mode) or destination_stat.st_nlink > 1:
+                raise ValueError(f"refusing to overwrite protected input/state file: {destination}")
+        destination_resolved = destination.resolve()
         destination_parent_name = destination.parent.resolve() / destination.name
-        if destination_exists and destination_stat is not None and stat.S_ISDIR(destination_stat.st_mode):
-            raise ValueError(f"report output path is a directory: {destination}")
         if ".git" in destination_resolved.parts or ".git" in destination.parts:
             raise ValueError(f"refusing to write report inside a .git directory: {destination}")
 
@@ -497,8 +503,7 @@ def render_report(
             alias_of_protected_path = any(
                 matches_protected(candidate)
                 and (
-                    destination_is_symlink
-                    or destination_parent_name != candidate_cache[candidate][0]
+                    destination_parent_name != candidate_cache[candidate][0]
                 )
                 for candidate in protected_paths
             )

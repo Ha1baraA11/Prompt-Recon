@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -200,6 +201,84 @@ def test_cli_staged_and_history_ignore_worktree_symlink_at_target(tmp_path: Path
     assert history_target.returncode == 1
     assert [item["path"] for item in json.loads(staged_target.stdout)["findings"]] == ["secret.py"]
     assert all(item["path"] == "secret.py" for item in json.loads(history_target.stdout)["findings"])
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows symlink creation may require elevated privileges")
+@pytest.mark.parametrize("dangling", [False, True])
+def test_cli_refuses_live_and_dangling_report_symlinks(tmp_path: Path, dangling: bool):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "clean.py").write_text("value = 1\n", encoding="utf-8", newline="\n")
+    outside = tmp_path / "outside.json"
+    outside.write_text("outside data\n", encoding="utf-8", newline="\n")
+    output = project / "report.json"
+    target = tmp_path / "missing.json" if dangling else outside
+    output.symlink_to(target)
+    before = outside.read_bytes()
+
+    result = _run("scan", str(project), "--format", "json", "--output", str(output), cwd=tmp_path)
+
+    assert result.returncode == 2
+    assert "refusing to overwrite protected input/state file" in result.stderr
+    assert output.is_symlink()
+    assert output.readlink() == target
+    if not dangling:
+        assert outside.read_bytes() == before
+
+
+def test_cli_refuses_multi_hardlink_report_target_outside_project(tmp_path: Path):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "clean.py").write_text("value = 1\n", encoding="utf-8", newline="\n")
+    outside = tmp_path / "outside.json"
+    outside.write_text("outside data\n", encoding="utf-8", newline="\n")
+    output = project / "report.json"
+    try:
+        os.link(outside, output)
+    except (NotImplementedError, OSError) as exc:
+        pytest.skip(f"hardlinks are unavailable: {exc}")
+    before = outside.read_bytes()
+
+    result = _run("scan", str(project), "--format", "json", "--output", str(output), cwd=tmp_path)
+
+    assert result.returncode == 2
+    assert "refusing to overwrite protected input/state file" in result.stderr
+    assert outside.read_bytes() == before
+    assert output.read_bytes() == before
+
+
+@pytest.mark.skipif(os.name == "nt", reason="FIFO files are POSIX-specific")
+def test_cli_refuses_fifo_report_target(tmp_path: Path):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "clean.py").write_text("value = 1\n", encoding="utf-8", newline="\n")
+    output = project / "report.json"
+    os.mkfifo(output)
+
+    result = _run("scan", str(project), "--format", "json", "--output", str(output), cwd=tmp_path)
+
+    assert result.returncode == 2
+    assert "refusing to overwrite protected input/state file" in result.stderr
+    assert stat.S_ISFIFO(output.lstat().st_mode)
+
+
+def test_rules_list_displays_custom_markup_description_literally(tmp_path: Path):
+    config = tmp_path / "custom.toml"
+    config.write_text(
+        '[[rule]]\n'
+        'id = "markup_rule"\n'
+        'description = "Custom [red]warning[/red] description"\n'
+        'pattern = "MARKER-[A-Z]{8}"\n'
+        'severity = "high"\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+
+    result = _run("rules", "list", "--config", str(config), cwd=tmp_path)
+
+    assert result.returncode == 0
+    compact_output = "".join(result.stdout.replace("│", "").split())
+    assert "Custom[red]warning[/red]description" in compact_output
 
 
 @pytest.mark.parametrize(

@@ -86,7 +86,7 @@ promptrecon --version
 
 ## 报告输出
 
-文件报告以原子方式写入。Prompt-Recon 拒绝覆盖扫描输入、配置或 baseline 文件，以及 `.git/` 内的路径；也会保护扫描项目中已有的其他文件，避免被 `--output` 覆盖。只有结构符合所请求格式的已有报告才能更新；零命中 JSONL 报告也支持重复扫描和幂等更新。不属于受保护输入的新报告路径可以正常创建。
+文件报告以原子方式写入。Prompt-Recon 拒绝覆盖扫描输入、配置或 baseline 文件、`.git/` 内的路径、符号链接（包括失效链接）、目录、特殊文件和多硬链接文件；也会保护扫描项目中已有的其他文件，避免被 `--output` 覆盖。只有结构符合所请求格式的已有报告才能更新；零命中 JSONL 报告也支持重复扫描和幂等更新。控制台路径按原文显示，SARIF 工件 URI 会进行百分号编码，JSON/JSONL 保留原始路径。
 
 ### 退出码
 
@@ -114,9 +114,9 @@ promptrecon baseline diff .
 - `prune` 移除过期条目，同时让新发现的命中继续保持未纳入 baseline。
 - `diff` 报告有效、过期和新增指纹的差异，不会修改 baseline。
 
-Baseline v2 会记录扫描范围，并兼容读取没有范围元数据的 v1 文件。`prune` 需要完整工作树扫描；子目录、暂存区、历史或单文件等部分范围扫描都会被拒绝。部分范围的 `update` 会保留范围外条目；`audit` 会将其标记为 `out_of_scope`，而不会误报为新增命中。
+Baseline v2 会记录扫描范围，并兼容读取没有范围元数据的 v1 文件。可选的 `unverified_entries` 列表会在配置变更后持续保护无法安全验证的指纹。`prune` 需要完整工作树扫描；子目录、暂存区、历史、单文件等部分范围扫描，或存在未验证条目时都会被拒绝。部分范围的 `update` 会保留范围外条目；`audit` 与 `diff` 共享一致的 active、stale、unverified、out_of_scope 和 new 分类逻辑。
 
-默认文件是 `.promptrecon.baseline.json`；可用 `--baseline path/to/baseline.json` 指定其他路径。显式指定的配置或 baseline 文件必须存在且有效；路径缺失会作为输入错误报告，不会静默回退到默认值。Baseline v2 还会记录有效配置和 ignore 文件的指纹。如果该指纹缺失或不匹配，或者存在无法验证的超大文件，`prune` 会被阻止。Baseline 命令也可以通过 `--staged` 或 `--history --ref main` 扫描暂存内容或 Git 历史。暂存扫描未指定 `--config` 时，会从 Git 索引读取 `.promptrecon.toml`、`.gitignore` 和 `.promptignore`，未暂存的文件改动不会影响暂存扫描结果。
+默认文件是 `.promptrecon.baseline.json`；可用 `--baseline path/to/baseline.json` 指定其他路径。显式指定的配置或 baseline 文件必须存在且有效；路径缺失会作为输入错误报告，不会静默回退到默认值。Baseline v2 还会记录有效配置和 ignore 文件的指纹。如果该指纹缺失或不匹配，或者存在无法验证的超大文件，`prune` 会被阻止。Baseline 命令也可以通过 `--staged` 或 `--history --ref main` 扫描暂存内容或 Git 历史。暂存扫描未指定 `--config` 时，会从 Git 索引读取 `.promptrecon.toml`、`.gitignore` 和 `.promptignore`，未暂存的文件改动不会影响暂存扫描结果。扫描会统一处理 UTF-8 BOM 和 LF、CRLF、CR 换行，使匹配、允许列表、行号和指纹保持一致。
 
 ## 配置
 
@@ -150,14 +150,14 @@ confidence = 0.9
 
 ## 处理误报
 
-- 在命中行添加 `# promptrecon: allow`，或在前一行添加 `# promptrecon: allow-next-line`，以接受有意保留的字面量。
+- 在命中行添加 `# promptrecon: allow`，或在前一行添加 `# promptrecon: allow-next-line`，以接受有意保留的字面量；指令必须位于 token 边界，较长的相似词不会触发它。
 - 使用 Git-ignore 风格语法将路径或匹配项加入 `.promptignore`，从扫描中排除。
 - 当某条规则不适合当前仓库时，可将它的 ID 加入 `[scan].disable_rules`。
 - 使用 `promptrecon baseline create` 或 `update` 记录已审查的命中；baseline 只包含指纹，不含凭据文本。
 
 ## 安全修复 Python 代码
 
-`promptrecon patch` 默认只预览建议变更，不会写入文件。它只处理值为字符串字面量的单行 Python 赋值。应用补丁时会拒绝符号链接和硬链接目标。请先检查差异，再决定是否添加 `--apply`：
+`promptrecon patch` 默认只预览建议变更，不会写入文件。它只处理值为字符串字面量的单行 Python 赋值。应用补丁时会保留已有的 UTF-8 BOM、换行符和权限，并拒绝符号链接和硬链接目标。请先检查差异，再决定是否添加 `--apply`：
 
 ```bash
 promptrecon patch settings.py --line 12 --env-var SERVICE_TOKEN

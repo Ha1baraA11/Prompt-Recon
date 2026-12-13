@@ -86,7 +86,7 @@ The supported `--format` values are `console`, `json`, `jsonl`, `csv`, `markdown
 
 ## Report Output
 
-File reports are written atomically. Prompt-Recon refuses to overwrite scan inputs, configuration or baseline files, and paths inside `.git/`. It also protects existing files inside the scanned project from `--output`; an existing report can be updated only when its structure matches the requested format. Zero-hit JSONL reports are supported for repeated scans. New report paths outside protected inputs are allowed.
+File reports are written atomically. Prompt-Recon refuses to overwrite scan inputs, configuration or baseline files, paths inside `.git/`, symlinks (including dangling links), directories, special files, and files with multiple hardlinks. It also protects existing files inside the scanned project from `--output`; an existing report can be updated only when its structure matches the requested format. Zero-hit JSONL reports are supported for repeated scans. Console paths are displayed literally, SARIF artifact URIs are percent-encoded, and JSON/JSONL keep raw paths.
 
 ### Exit codes
 
@@ -114,9 +114,9 @@ promptrecon baseline diff .
 - `prune` removes stale entries while leaving newly discovered findings unbaselined.
 - `diff` reports the active, stale, and new fingerprint delta without modifying the baseline.
 
-Baseline v2 records the scan scope and remains compatible with v1 baselines, which are loaded without scope metadata. `prune` requires a full worktree scan and is refused for subdirectory, staged, history, or single-file scopes. Partial-scope `update` preserves entries outside the scanned scope, and `audit` identifies them as `out_of_scope` rather than reporting them as new findings.
+Baseline v2 records the scan scope and remains compatible with v1 baselines, which are loaded without scope metadata. Its optional `unverified_entries` list tracks fingerprints that could not be verified safely across configuration changes. `prune` requires a full worktree scan and is refused for subdirectory, staged, history, or single-file scopes, or when unverified entries remain. Partial-scope `update` preserves entries outside the scanned scope, and `audit` and `diff` share the same active, stale, unverified, out-of-scope, and new classification.
 
-The default path is `.promptrecon.baseline.json`; select another with `--baseline path/to/baseline.json`. An explicitly selected config or baseline must exist and validate; a missing path is an input error rather than a request to use defaults. Baseline v2 also records a fingerprint of the effective config and ignore-file inputs. `prune` is blocked when that fingerprint is missing or differs, or when oversized files could not be verified. Baseline commands can also scan staged content or Git history using `--staged` or `--history --ref main`. For staged scans without `--config`, `.promptrecon.toml`, `.gitignore`, and `.promptignore` are read from the Git index, so unstaged edits to those files do not affect staged scan results.
+The default path is `.promptrecon.baseline.json`; select another with `--baseline path/to/baseline.json`. An explicitly selected config or baseline must exist and validate; a missing path is an input error rather than a request to use defaults. Baseline v2 also records a fingerprint of the effective config and ignore-file inputs. `prune` is blocked when that fingerprint is missing or differs, or when oversized files could not be verified. Baseline commands can also scan staged content or Git history using `--staged` or `--history --ref main`. For staged scans without `--config`, `.promptrecon.toml`, `.gitignore`, and `.promptignore` are read from the Git index, so unstaged edits to those files do not affect staged scan results. Scanning normalizes UTF-8 BOMs and LF, CRLF, or CR line endings for consistent matches, allowlist handling, line numbers, and fingerprints.
 
 ## Configuration
 
@@ -150,14 +150,14 @@ The 34 built-in offline rules cover AI providers, Git hosting, cloud and infrast
 
 ## Handling false positives
 
-- Add `# promptrecon: allow` to the finding line, or `# promptrecon: allow-next-line` to the preceding line, for an intentional literal.
+- Add `# promptrecon: allow` to the finding line, or `# promptrecon: allow-next-line` to the preceding line, for an intentional literal; these directives require token boundaries and are not triggered by longer lookalike words.
 - Add paths or patterns to `.promptignore` to exclude them using Git-ignore-style syntax.
 - Add a rule ID to `[scan].disable_rules` when a rule is not appropriate for the repository.
 - Review and baseline accepted findings with `promptrecon baseline create` or `update`; the baseline contains fingerprints, not secret text.
 
 ## Safe Python remediation
 
-`promptrecon patch` previews a proposed change and does not write by default. It handles only a single-line Python assignment whose value is a string literal. Applying a patch refuses symlink and hardlink targets. Review the diff before adding `--apply`:
+`promptrecon patch` previews a proposed change and does not write by default. It handles only a single-line Python assignment whose value is a string literal. Applying a patch preserves an existing UTF-8 BOM, line endings, and permissions, and refuses symlink or hardlink targets. Review the diff before adding `--apply`:
 
 ```bash
 promptrecon patch settings.py --line 12 --env-var SERVICE_TOKEN
