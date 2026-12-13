@@ -5,10 +5,8 @@ from __future__ import annotations
 import argparse
 import csv
 import json
-import os
 import stat
 import sys
-import tempfile
 import warnings
 from pathlib import Path
 
@@ -20,6 +18,7 @@ from .config import load_config
 from .core import build_ignore_spec, scan_worktree
 from .git import GitError, repo_root, scan_history, scan_staged
 from .models import Finding, ScanOptions, ScanResult
+from .remediation import apply_python_patch, plan_python_patch
 from .rules.defaults import builtin_rules
 
 
@@ -203,33 +202,15 @@ def cmd_hook(args: argparse.Namespace) -> int:
 
 
 def cmd_patch(args: argparse.Namespace) -> int:
-    path = Path(args.file)
-    env_var = args.env_var or "SECURE_PROMPT_KEY"
-    import re
-    if not re.fullmatch(r"[A-Z_][A-Z0-9_]*", env_var):
-        raise ValueError("--env-var must be an uppercase environment variable name")
-    lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
-    line_number = args.line
-    if line_number is None and args.snippet:
-        matches = [index for index, line in enumerate(lines, 1) if args.snippet in line]
-        if len(matches) != 1:
-            raise ValueError("legacy snippet must identify exactly one line; use --line instead")
-        line_number = matches[0]
-    if not line_number or line_number > len(lines):
-        raise ValueError("--line must identify an existing Python assignment line")
-    old = lines[line_number - 1]
-    if not re.match(r"^\s*[A-Za-z_]\w*\s*=\s*(['\"]).*\1\s*(?:#.*)?(?:\n)?$", old):
-        raise ValueError("only a single quoted Python assignment can be patched safely")
-    replacement = re.sub(r"(=\s*)(['\"]).*\2", rf'\1os.environ["{env_var}"]', old)
-    if "import os" not in "".join(lines) and "from os import" not in "".join(lines):
-        replacement = "import os\n" + replacement
-    print(f"--- {path}\n+++ {path}\n@@ line {line_number} @@\n-<redacted assignment>\n+{replacement.rstrip()}")
+    preview = plan_python_patch(
+        Path(args.file),
+        line=args.line,
+        snippet=args.snippet,
+        env_var=args.env_var or "SECURE_PROMPT_KEY",
+    )
+    print(preview.diff_preview)
     if args.apply:
-        target = "".join(lines[: line_number - 1]) + replacement + "".join(lines[line_number:])
-        with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False) as handle:
-            handle.write(target)
-            temporary = Path(handle.name)
-        os.replace(temporary, path)
+        apply_python_patch(preview)
         print("Applied safe replacement.")
     return 0
 

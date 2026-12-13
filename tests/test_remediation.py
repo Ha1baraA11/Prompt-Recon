@@ -1,0 +1,251 @@
+import ast
+import os
+import stat
+import subprocess
+import sys
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+from promptrecon.remediation import PatchPreview, apply_python_patch, plan_python_patch
+
+
+def _patch_cli(path: Path, *options: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, "-m", "promptrecon", "patch", str(path), *options],
+        capture_output=True,
+        text=True,
+    )
+
+
+def test_indented_function_assignment_gets_module_import_and_runs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    path = tmp_path / "settings.py"
+    path.write_text('def load():\n    token = "fixture"\n    return token\n', encoding="utf-8")  # promptrecon: allow
+
+    preview = plan_python_patch(path, line=2)
+
+    assert preview.added_import
+    assert preview.import_line == 1
+    assert preview.replacement_line == '    token = os.environ["SECURE_PROMPT_KEY"]'
+    assert preview.patched_text.startswith("import os\ndef load():\n")
+    compile(preview.patched_text, str(path), "exec")
+    monkeypatch.setenv("SECURE_PROMPT_KEY", "from-environment")
+    namespace: dict[str, object] = {}
+    exec(compile(preview.patched_text, str(path), "exec"), namespace)
+    assert namespace["load"]() == "from-environment"  # type: ignore[operator]
+
+
+def test_import_respects_shebang_encoding_docstring_and_future_import(tmp_path: Path):
+    path = tmp_path / "settings.py"
+    path.write_text(
+        '#!/usr/bin/env python3\n'
+        '# -*- coding: utf-8 -*-\n'
+        '"""A module docstring."""\n'
+        "from __future__ import annotations\n"
+        'token: str = "fixture"\n',
+        encoding="utf-8",
+    )  # promptrecon: allow
+
+    preview = plan_python_patch(path, line=5)
+
+    assert preview.import_line == 5
+    assert preview.patched_text.splitlines()[:6] == [
+        "#!/usr/bin/env python3",
+        "# -*- coding: utf-8 -*-",
+        '"""A module docstring."""',
+        "from __future__ import annotations",
+        "import os",
+        'token: str = os.environ["SECURE_PROMPT_KEY"]',
+    ]
+    compile(preview.patched_text, str(path), "exec")
+
+
+@pytest.mark.parametrize(
+    ("source", "target_line"),
+    [
+        ('"""import os is only documentation"""\ntoken = "fixture"\n', 2),
+        ('# import os is only a comment\ntoken = "fixture"\n', 2),
+    ],
+)
+def test_textual_import_mentions_do_not_suppress_real_import(
+    tmp_path: Path, source: str, target_line: int
+):
+    path = tmp_path / "settings.py"
+    path.write_text(source, encoding="utf-8")  # promptrecon: allow
+
+    preview = plan_python_patch(path, line=target_line)
+
+    assert preview.added_import
+    tree = ast.parse(preview.patched_text)
+    assert sum(
+        1
+        for node in tree.body
+        if isinstance(node, ast.Import)
+        for alias in node.names
+        if alias.name == "os"
+    ) == 1
+
+
+def test_existing_top_level_os_import_is_not_duplicated(tmp_path: Path):
+    path = tmp_path / "settings.py"
+    path.write_text('import os\ntoken = "fixture"\n', encoding="utf-8")  # promptrecon: allow
+
+    preview = plan_python_patch(path, line=2)
+
+    assert not preview.added_import
+    assert preview.import_line is None
+    assert preview.patched_text.count("import os") == 1
+
+
+def test_from_os_import_does_not_bind_os_name(tmp_path: Path):
+    path = tmp_path / "settings.py"
+    path.write_text('from os import environ\ntoken = "fixture"\n', encoding="utf-8")  # promptrecon: allow
+
+    preview = plan_python_patch(path, line=2)
+
+    assert preview.added_import
+    assert preview.patched_text.startswith("import os\nfrom os import environ\n")
+
+
+def test_apply_preserves_crlf_and_executable_permissions(tmp_path: Path):
+    path = tmp_path / "settings.py"
+    path.write_bytes(b'token = "fixture"\r\n')  # promptrecon: allow
+    path.chmod(0o755)
+    preview = plan_python_patch(path, line=1)
+
+    assert preview.patched_text == 'import os\r\ntoken = os.environ["SECURE_PROMPT_KEY"]\r\n'
+    apply_python_patch(preview)
+
+    assert path.read_bytes() == b'import os\r\ntoken = os.environ["SECURE_PROMPT_KEY"]\r\n'
+    assert stat.S_IMODE(path.stat().st_mode) == 0o755
+    assert all(line.endswith(b"\r\n") for line in path.read_bytes().splitlines(keepends=True))
+
+
+def test_type_annotated_assignment_is_patched(tmp_path: Path):
+    path = tmp_path / "settings.py"
+    path.write_text('token: str = "fixture"  # retain comment\n', encoding="utf-8")  # promptrecon: allow
+
+    preview = plan_python_patch(path, line=1)
+
+    assert preview.replacement_line == 'token: str = os.environ["SECURE_PROMPT_KEY"]  # retain comment'
+    assert preview.patched_text == (
+        'import os\ntoken: str = os.environ["SECURE_PROMPT_KEY"]  # retain comment\n'
+    )
+
+
+def test_utf8_byte_offsets_preserve_non_ascii_target_and_comment(tmp_path: Path):
+    path = tmp_path / "settings.py"
+    path.write_text('π = "fixture"  # keep 雪\n', encoding="utf-8")
+
+    preview = plan_python_patch(path, line=1)
+
+    assert preview.replacement_line == 'π = os.environ["SECURE_PROMPT_KEY"]  # keep 雪'
+    assert preview.patched_text == 'import os\nπ = os.environ["SECURE_PROMPT_KEY"]  # keep 雪\n'
+
+
+@pytest.mark.parametrize(
+    ("source", "line"),
+    [
+        ('token = """multi-line\nvalue"""\n', 1),
+        ('a = "x"; b = 1\n', 1),
+        ("token = 42\n", 1),
+        ("token = \n", 1),
+    ],
+)
+def test_invalid_assignments_fail_without_changing_bytes_or_mode(
+    tmp_path: Path, source: str, line: int
+):
+    path = tmp_path / "invalid.py"
+    path.write_text(source, encoding="utf-8")  # promptrecon: allow
+    path.chmod(0o640)
+    original_bytes = path.read_bytes()
+    original_mode = stat.S_IMODE(path.stat().st_mode)
+
+    with pytest.raises(ValueError):
+        plan_python_patch(path, line=line)
+
+    result = _patch_cli(path, "--line", str(line), "--apply")
+    assert result.returncode == 2
+    assert path.read_bytes() == original_bytes
+    assert stat.S_IMODE(path.stat().st_mode) == original_mode
+
+
+def test_invalid_utf8_and_bad_environment_name_are_rejected(tmp_path: Path):
+    path = tmp_path / "settings.py"
+    path.write_bytes(b'token = "fixture"\n\xff')
+    with pytest.raises(ValueError, match="UTF-8"):
+        plan_python_patch(path, line=1)
+
+    path.write_text('token = "fixture"\n', encoding="utf-8")  # promptrecon: allow
+    with pytest.raises(ValueError, match="env_var"):
+        plan_python_patch(path, line=1, env_var="bad-name")
+
+
+def test_legacy_snippet_must_select_exactly_one_line(tmp_path: Path):
+    path = tmp_path / "settings.py"
+    path.write_text('first = "fixture"\nsecond = "sample"\n', encoding="utf-8")
+
+    preview = plan_python_patch(path, snippet="second =")
+    assert preview.line == 2
+    with pytest.raises(ValueError, match="exactly one line"):
+        plan_python_patch(path, snippet="=")
+
+
+def test_cli_preview_is_redacted_and_read_only(tmp_path: Path):
+    path = tmp_path / "settings.py"
+    raw_secret = "sensitive-demo-value-42"
+    path.write_text(f'token = "{raw_secret}"\n', encoding="utf-8")  # promptrecon: allow
+    path.chmod(0o640)
+    original_bytes = path.read_bytes()
+    original_mode = stat.S_IMODE(path.stat().st_mode)
+
+    preview = _patch_cli(path, "--line", "1", "--env-var", "TOKEN")
+
+    assert preview.returncode == 0
+    assert raw_secret not in preview.stdout
+    assert "-<redacted assignment>" in preview.stdout
+    assert '+token = os.environ["TOKEN"]' in preview.stdout
+    assert path.read_bytes() == original_bytes
+    assert stat.S_IMODE(path.stat().st_mode) == original_mode
+
+
+def test_diff_redacts_secret_retained_in_trailing_comment(tmp_path: Path):
+    path = tmp_path / "settings.py"
+    raw_secret = "sensitive-demo-value-42"
+    path.write_text(f'token = "{raw_secret}"  # {raw_secret}\n', encoding="utf-8")  # promptrecon: allow
+
+    preview = plan_python_patch(path, line=1)
+
+    assert raw_secret not in preview.diff_preview
+    assert raw_secret in preview.replacement_line
+
+
+def test_apply_revalidates_preview_before_touching_file(tmp_path: Path):
+    path = tmp_path / "settings.py"
+    path.write_text('token = "fixture"\n', encoding="utf-8")  # promptrecon: allow
+    original_bytes = path.read_bytes()
+    preview = plan_python_patch(path, line=1)
+    forged_preview: PatchPreview = replace(preview, patched_text=preview.patched_text + "not valid python !!!")
+
+    with pytest.raises(ValueError):
+        apply_python_patch(forged_preview)
+
+    assert path.read_bytes() == original_bytes
+
+
+def test_apply_cleans_temporary_file_when_replace_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    path = tmp_path / "settings.py"
+    path.write_text('token = "fixture"\n', encoding="utf-8")  # promptrecon: allow
+    original_bytes = path.read_bytes()
+    preview = plan_python_patch(path, line=1)
+
+    def fail_replace(_source: object, _destination: object) -> None:
+        raise OSError("replace failed")
+
+    monkeypatch.setattr(os, "replace", fail_replace)
+    with pytest.raises(OSError, match="replace failed"):
+        apply_python_patch(preview)
+
+    assert path.read_bytes() == original_bytes
+    assert list(tmp_path.iterdir()) == [path]
