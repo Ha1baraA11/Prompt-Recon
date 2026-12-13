@@ -2,3 +2,6 @@ include LICENSE CHANGELOG.md SECURITY.md CONTRIBUTING.md .promptrecon.toml.examp
 include README*.md
 include assets/logo.png
 recursive-include promptrecon/rules *.toml
+recursive-include scripts *.py
+recursive-include tests *.py
+global-exclude __pycache__ *.py[cod]

@@ -27,6 +27,15 @@ jobs:
           "$RUNNER_TEMP/promptrecon-smoke/bin/python" -m pip install dist/*.whl
           "$RUNNER_TEMP/promptrecon-smoke/bin/promptrecon" --version
           "$RUNNER_TEMP/promptrecon-smoke/bin/promptrecon" rules list --format json
+      - name: Verify built sdist
+        run: |
+          rm -rf "$RUNNER_TEMP/promptrecon-sdist" "$RUNNER_TEMP/promptrecon-sdist-venv"
+          mkdir -p "$RUNNER_TEMP/promptrecon-sdist"
+          tar -xzf dist/*.tar.gz -C "$RUNNER_TEMP/promptrecon-sdist" --strip-components=1
+          python -m venv "$RUNNER_TEMP/promptrecon-sdist-venv"
+          "$RUNNER_TEMP/promptrecon-sdist-venv/bin/python" -m pip install --upgrade pip
+          "$RUNNER_TEMP/promptrecon-sdist-venv/bin/python" -m pip install "$RUNNER_TEMP/promptrecon-sdist[dev]"
+          (cd "$RUNNER_TEMP/promptrecon-sdist" && "$RUNNER_TEMP/promptrecon-sdist-venv/bin/pytest" -q)
 
   cross-platform:
     runs-on: ${{ matrix.os }}
