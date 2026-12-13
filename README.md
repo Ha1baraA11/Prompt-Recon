@@ -11,7 +11,6 @@
 
 <p align="center">
   <a href="https://github.com/Ha1baraA11/Prompt-Recon/actions/workflows/ci.yml"><img src="https://github.com/Ha1baraA11/Prompt-Recon/actions/workflows/ci.yml/badge.svg" alt="CI status"></a>
-  <a href="https://pypi.org/project/promptrecon/"><img src="https://img.shields.io/pypi/v/promptrecon" alt="PyPI version"></a>
   <img src="https://img.shields.io/badge/python-3.10--3.15-blue" alt="Python 3.10 to 3.15">
   <img src="https://img.shields.io/badge/license-MIT-green" alt="MIT license">
 </p>

@@ -21,7 +21,7 @@ def _patch_cli(path: Path, *options: str) -> subprocess.CompletedProcess[str]:
 
 def test_indented_function_assignment_gets_module_import_and_runs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     path = tmp_path / "settings.py"
-    path.write_text('def load():\n    token = "fixture"\n    return token\n', encoding="utf-8")  # promptrecon: allow
+    path.write_text('def load():\n    token = "fixture"\n    return token\n', encoding="utf-8", newline="\n")  # promptrecon: allow
 
     preview = plan_python_patch(path, line=2)
 
@@ -45,6 +45,7 @@ def test_import_respects_shebang_encoding_docstring_and_future_import(tmp_path: 
         "from __future__ import annotations\n"
         'token: str = "fixture"\n',
         encoding="utf-8",
+        newline="\n",
     )  # promptrecon: allow
 
     preview = plan_python_patch(path, line=5)
@@ -72,7 +73,7 @@ def test_textual_import_mentions_do_not_suppress_real_import(
     tmp_path: Path, source: str, target_line: int
 ):
     path = tmp_path / "settings.py"
-    path.write_text(source, encoding="utf-8")  # promptrecon: allow
+    path.write_text(source, encoding="utf-8", newline="\n")  # promptrecon: allow
 
     preview = plan_python_patch(path, line=target_line)
 
@@ -89,7 +90,7 @@ def test_textual_import_mentions_do_not_suppress_real_import(
 
 def test_existing_top_level_os_import_is_not_duplicated(tmp_path: Path):
     path = tmp_path / "settings.py"
-    path.write_text('import os\ntoken = "fixture"\n', encoding="utf-8")  # promptrecon: allow
+    path.write_text('import os\ntoken = "fixture"\n', encoding="utf-8", newline="\n")  # promptrecon: allow
 
     preview = plan_python_patch(path, line=2)
 
@@ -100,7 +101,7 @@ def test_existing_top_level_os_import_is_not_duplicated(tmp_path: Path):
 
 def test_from_os_import_does_not_bind_os_name(tmp_path: Path):
     path = tmp_path / "settings.py"
-    path.write_text('from os import environ\ntoken = "fixture"\n', encoding="utf-8")  # promptrecon: allow
+    path.write_text('from os import environ\ntoken = "fixture"\n', encoding="utf-8", newline="\n")  # promptrecon: allow
 
     preview = plan_python_patch(path, line=2)
 
@@ -112,19 +113,22 @@ def test_apply_preserves_crlf_and_executable_permissions(tmp_path: Path):
     path = tmp_path / "settings.py"
     path.write_bytes(b'token = "fixture"\r\n')  # promptrecon: allow
     path.chmod(0o755)
+    expected_mode = stat.S_IMODE(path.stat().st_mode)
     preview = plan_python_patch(path, line=1)
 
     assert preview.patched_text == 'import os\r\ntoken = os.environ["SECURE_PROMPT_KEY"]\r\n'
     apply_python_patch(preview)
 
     assert path.read_bytes() == b'import os\r\ntoken = os.environ["SECURE_PROMPT_KEY"]\r\n'
-    assert stat.S_IMODE(path.stat().st_mode) == 0o755
+    assert stat.S_IMODE(path.stat().st_mode) == expected_mode
+    if os.name != "nt":
+        assert expected_mode == 0o755
     assert all(line.endswith(b"\r\n") for line in path.read_bytes().splitlines(keepends=True))
 
 
 def test_type_annotated_assignment_is_patched(tmp_path: Path):
     path = tmp_path / "settings.py"
-    path.write_text('token: str = "fixture"  # retain comment\n', encoding="utf-8")  # promptrecon: allow
+    path.write_text('token: str = "fixture"  # retain comment\n', encoding="utf-8", newline="\n")  # promptrecon: allow
 
     preview = plan_python_patch(path, line=1)
 
@@ -136,7 +140,7 @@ def test_type_annotated_assignment_is_patched(tmp_path: Path):
 
 def test_utf8_byte_offsets_preserve_non_ascii_target_and_comment(tmp_path: Path):
     path = tmp_path / "settings.py"
-    path.write_text('π = "fixture"  # keep 雪\n', encoding="utf-8")
+    path.write_text('π = "fixture"  # keep 雪\n', encoding="utf-8", newline="\n")
 
     preview = plan_python_patch(path, line=1)
 
@@ -157,7 +161,7 @@ def test_invalid_assignments_fail_without_changing_bytes_or_mode(
     tmp_path: Path, source: str, line: int
 ):
     path = tmp_path / "invalid.py"
-    path.write_text(source, encoding="utf-8")  # promptrecon: allow
+    path.write_text(source, encoding="utf-8", newline="\n")  # promptrecon: allow
     path.chmod(0o640)
     original_bytes = path.read_bytes()
     original_mode = stat.S_IMODE(path.stat().st_mode)
@@ -177,14 +181,14 @@ def test_invalid_utf8_and_bad_environment_name_are_rejected(tmp_path: Path):
     with pytest.raises(ValueError, match="UTF-8"):
         plan_python_patch(path, line=1)
 
-    path.write_text('token = "fixture"\n', encoding="utf-8")  # promptrecon: allow
+    path.write_text('token = "fixture"\n', encoding="utf-8", newline="\n")  # promptrecon: allow
     with pytest.raises(ValueError, match="env_var"):
         plan_python_patch(path, line=1, env_var="bad-name")
 
 
 def test_legacy_snippet_must_select_exactly_one_line(tmp_path: Path):
     path = tmp_path / "settings.py"
-    path.write_text('first = "fixture"\nsecond = "sample"\n', encoding="utf-8")
+    path.write_text('first = "fixture"\nsecond = "sample"\n', encoding="utf-8", newline="\n")
 
     preview = plan_python_patch(path, snippet="second =")
     assert preview.line == 2
@@ -195,7 +199,7 @@ def test_legacy_snippet_must_select_exactly_one_line(tmp_path: Path):
 def test_cli_preview_is_redacted_and_read_only(tmp_path: Path):
     path = tmp_path / "settings.py"
     raw_secret = "sensitive-demo-value-42"
-    path.write_text(f'token = "{raw_secret}"\n', encoding="utf-8")  # promptrecon: allow
+    path.write_text(f'token = "{raw_secret}"\n', encoding="utf-8", newline="\n")  # promptrecon: allow
     path.chmod(0o640)
     original_bytes = path.read_bytes()
     original_mode = stat.S_IMODE(path.stat().st_mode)
@@ -213,7 +217,7 @@ def test_cli_preview_is_redacted_and_read_only(tmp_path: Path):
 def test_diff_redacts_secret_retained_in_trailing_comment(tmp_path: Path):
     path = tmp_path / "settings.py"
     raw_secret = "sensitive-demo-value-42"
-    path.write_text(f'token = "{raw_secret}"  # {raw_secret}\n', encoding="utf-8")  # promptrecon: allow
+    path.write_text(f'token = "{raw_secret}"  # {raw_secret}\n', encoding="utf-8", newline="\n")  # promptrecon: allow
 
     preview = plan_python_patch(path, line=1)
 
@@ -223,7 +227,7 @@ def test_diff_redacts_secret_retained_in_trailing_comment(tmp_path: Path):
 
 def test_apply_revalidates_preview_before_touching_file(tmp_path: Path):
     path = tmp_path / "settings.py"
-    path.write_text('token = "fixture"\n', encoding="utf-8")  # promptrecon: allow
+    path.write_text('token = "fixture"\n', encoding="utf-8", newline="\n")  # promptrecon: allow
     original_bytes = path.read_bytes()
     preview = plan_python_patch(path, line=1)
     forged_preview: PatchPreview = replace(preview, patched_text=preview.patched_text + "not valid python !!!")
@@ -236,7 +240,7 @@ def test_apply_revalidates_preview_before_touching_file(tmp_path: Path):
 
 def test_apply_cleans_temporary_file_when_replace_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     path = tmp_path / "settings.py"
-    path.write_text('token = "fixture"\n', encoding="utf-8")  # promptrecon: allow
+    path.write_text('token = "fixture"\n', encoding="utf-8", newline="\n")  # promptrecon: allow
     original_bytes = path.read_bytes()
     preview = plan_python_patch(path, line=1)
 

@@ -1,5 +1,6 @@
 import argparse
 import json
+import os
 import stat
 import subprocess
 import sys
@@ -197,12 +198,15 @@ def test_atomic_baseline_writes_preserve_permissions_and_unique_entries(tmp_path
     assert json.loads(path.read_text())["entries"] == ["a" * 64, "b" * 64]
 
     path.chmod(0o640)
+    expected_mode = stat.S_IMODE(path.stat().st_mode)
     finding = Finding("demo", "a.py", 1, Severity.HIGH, 1.0, "[REDACTED]", "c" * 64)
     write_baseline(path, [finding], force=True)
-    assert stat.S_IMODE(path.stat().st_mode) == 0o640
+    assert stat.S_IMODE(path.stat().st_mode) == expected_mode
+    if os.name != "nt":
+        assert expected_mode == 0o640
 
     write_baseline_entries(path, ["d" * 64], force=True)
-    assert stat.S_IMODE(path.stat().st_mode) == 0o640
+    assert stat.S_IMODE(path.stat().st_mode) == expected_mode
 
 
 def test_atomic_baseline_write_cleans_temp_file_after_replace_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

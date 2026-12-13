@@ -20,12 +20,26 @@ import subprocess
 import os
 import sys
 import shutil
+import stat
+from collections.abc import Callable
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO_ROOT)
 
 from promptrecon.core import scan_file, load_ignore_patterns, should_ignore
 from promptrecon.rules.builtin import load_builtin_rules
+
+
+def _rmtree_on_error(func: Callable[[str], object], path: str, _error: object) -> None:
+    os.chmod(path, stat.S_IWRITE)
+    func(path)
+
+
+def _rmtree(path: str) -> None:
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=_rmtree_on_error)
+    else:
+        shutil.rmtree(path, onerror=_rmtree_on_error)
 
 
 class TestPreCommitHook(unittest.TestCase):
@@ -66,7 +80,7 @@ class TestPreCommitHook(unittest.TestCase):
         self.assertIn(sys.executable, hook_content)
 
     def tearDown(self):
-        shutil.rmtree(self.temp_dir)
+        _rmtree(self.temp_dir)
 
     def _git_commit(self, msg='test'):
         result = subprocess.run(
