@@ -277,7 +277,7 @@ def test_rules_list_displays_custom_markup_description_literally(tmp_path: Path)
     result = _run("rules", "list", "--config", str(config), cwd=tmp_path)
 
     assert result.returncode == 0
-    compact_output = "".join(result.stdout.replace("│", "").split())
+    compact_output = "".join(result.stdout.replace("│", "").replace("|", "").split())
     assert "Custom[red]warning[/red]description" in compact_output
 
 
