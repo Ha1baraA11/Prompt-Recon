@@ -442,7 +442,8 @@ def render_report(
             raise ValueError(f"refusing to write report inside a .git directory: {destination}")
 
         candidate_cache: dict[Path, tuple[Path, os.stat_result | None]] = {}
-        for candidate in (*always_protected_paths, *protected_paths):
+        parent_cache: dict[Path, Path] = {}
+        for candidate in always_protected_paths:
             if candidate in candidate_cache:
                 continue
             candidate_resolved = candidate.resolve()
@@ -452,6 +453,25 @@ def render_report(
                     candidate_stat = candidate.stat()
                 except OSError:
                     pass
+            candidate_cache[candidate] = (candidate_resolved, candidate_stat)
+
+        for candidate in protected_paths:
+            if candidate in candidate_cache:
+                continue
+            if destination_exists:
+                candidate_resolved = candidate.resolve()
+                try:
+                    candidate_stat = candidate.stat()
+                except OSError:
+                    candidate_stat = None
+            else:
+                parent = candidate.parent
+                resolved_parent = parent_cache.get(parent)
+                if resolved_parent is None:
+                    resolved_parent = parent.resolve()
+                    parent_cache[parent] = resolved_parent
+                candidate_resolved = resolved_parent / candidate.name
+                candidate_stat = None
             candidate_cache[candidate] = (candidate_resolved, candidate_stat)
 
         def matches_protected(candidate: Path) -> bool:
