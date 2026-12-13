@@ -90,6 +90,26 @@ def test_init_creates_directory_and_explicit_toml_targets_and_refuses_overwrite(
     assert load_config(explicit_config).max_file_size == 2 * 1024 * 1024
 
 
+def test_init_example_rule_is_literal_toml_and_detects_token(tmp_path: Path):
+    project = tmp_path / "project"
+    assert _run("init", str(project)).returncode == 0
+    generated = project / ".promptrecon.toml"
+    example = Path(__file__).parents[1] / ".promptrecon.toml.example"
+    assert generated.read_bytes() == example.read_bytes()
+    starter = generated.read_text(encoding="utf-8")
+    assert "# pattern = '\\bint_[A-Za-z0-9]{24,}\\b'" in starter
+    active = "\n".join(line[2:] if line.startswith("# ") and line[2:].startswith(("[[rule]]", "id =", "description =", "pattern =", "severity =", "confidence =")) else line for line in starter.splitlines()) + "\n"
+    generated.write_text(active, encoding="utf-8")
+    loaded = load_config(generated)
+    assert loaded.rules[0].id == "internal_token"
+    token = "int_" + "123456789012345678901234"
+    source = project / "sample.txt"
+    source.write_text(f"credential = {token}\n", encoding="utf-8")
+    result = _run("scan", str(source))
+    assert result.returncode == 1
+    assert "internal_token" in result.stdout
+
+
 def test_doctor_reports_healthy_repository_and_tooling(tmp_path: Path):
     if shutil.which("git") is None:
         pytest.skip("Git is required for the repository health check")
@@ -136,6 +156,26 @@ def test_doctor_returns_two_for_invalid_config_or_baseline(tmp_path: Path, optio
     assert "[ERROR]" in result.stdout
     expected_check = "Config" if option == "--config" else "Baseline"
     assert expected_check in result.stdout
+
+
+def test_doctor_errors_on_invalid_secret_group_and_warns_unknown_disabled(tmp_path: Path):
+    repository = tmp_path / "repo"
+    repository.mkdir()
+    config = repository / ".promptrecon.toml"
+    config.write_text(
+        '[scan]\ndisable_rules = ["unknown_rule"]\n\n'
+        '[[rule]]\nid = "bad_group"\ndescription = "bad group"\n'
+        'pattern = "TOKEN"\nsecret_group = 3\n',
+        encoding="utf-8",
+    )
+    invalid = _run("doctor", str(repository))
+    assert invalid.returncode == 2
+    assert "[ERROR] Config" in invalid.stdout
+
+    config.write_text('[scan]\ndisable_rules = ["unknown_rule"]\n', encoding="utf-8")
+    warning = _run("doctor", str(repository))
+    assert warning.returncode == 0
+    assert "[WARN] Unknown disabled rule(s): unknown_rule" in warning.stdout
 
 
 def test_rules_list_default_table_and_json_with_custom_disabled_rules(tmp_path: Path):

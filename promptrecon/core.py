@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import bisect
 import functools
 import hashlib
 import math
@@ -91,8 +92,7 @@ def _entropy(value: str) -> float:
     return -sum((count / length) * math.log2(count / length) for count in counts.values())
 
 
-def _has_allowlist(content: str, line: int) -> bool:
-    lines = content.splitlines()
+def _has_allowlist(lines: list[str], line: int) -> bool:
     current = lines[line - 1] if line <= len(lines) else ""
     previous = lines[line - 2] if line > 1 else ""
     return "promptrecon: allow" in current.lower() or "promptrecon: allow-next-line" in previous.lower()
@@ -102,6 +102,9 @@ def match_content(content: str | bytes, rules: Iterable[Rule]) -> list[ContentMa
     """Find and filter secrets in content without binding them to a path."""
     if isinstance(content, bytes):
         content = content.decode("utf-8", errors="replace")
+    lines = content.splitlines() if content else []
+    line_starts = [0]
+    line_starts.extend(index + 1 for index, char in enumerate(content) if char == "\n")
     candidates: list[_Candidate] = []
     severity_ranks = {"low": 0, "medium": 1, "high": 2, "critical": 3}
     for rule in rules:
@@ -112,11 +115,11 @@ def match_content(content: str | bytes, rules: Iterable[Rule]) -> list[ContentMa
             secret = match.group(rule.secret_group) if rule.secret_group is not None else match.group(0)
             if secret is None or start == -1 or end <= start:
                 continue
-            line = content.count("\n", 0, start) + 1
+            line = bisect.bisect_right(line_starts, start)
             if rule.id == "high_entropy" and (_entropy(secret) < 4.2 or len(set(secret)) < 10):
                 continue
             tier = 1 if rule.id == "high_entropy" else 2 if rule.id in {"generic_secret", "env_secret"} else 3
-            if _has_allowlist(content, line):
+            if _has_allowlist(lines, line):
                 continue
             if _is_placeholder(secret) and not (tier == 3 and rule.id in {"database_url", "slack_webhook", "discord_webhook"}):
                 continue
@@ -130,12 +133,18 @@ def match_content(content: str | bytes, rules: Iterable[Rule]) -> list[ContentMa
         -(candidate.end - candidate.start), candidate.rule.id, candidate.start, candidate.end,
     ))
     accepted: list[_Candidate] = []
-    accepted_spans: list[tuple[int, int]] = []
+    accepted_starts: list[int] = []
+    accepted_ends: list[int] = []
     for candidate in candidates:
-        if any(candidate.start < end and candidate.end > start for start, end in accepted_spans):
+        index = bisect.bisect_right(accepted_starts, candidate.start)
+        if (
+            (index > 0 and accepted_ends[index - 1] > candidate.start)
+            or (index < len(accepted_starts) and accepted_starts[index] < candidate.end)
+        ):
             continue
         accepted.append(candidate)
-        accepted_spans.append((candidate.start, candidate.end))
+        accepted_starts.insert(index, candidate.start)
+        accepted_ends.insert(index, candidate.end)
 
     matches = [
         ContentMatch(candidate.rule, candidate.line, candidate.secret, redact(candidate.secret), candidate.start)
@@ -197,7 +206,16 @@ def scan_worktree(options: ScanOptions, rules: Iterable[Rule], ignore_spec: path
             result.skipped_files += 1
             return
         try:
-            raw = file_path.read_bytes()
+            file_stat = file_path.stat()
+        except OSError as exc:
+            result.errors.append(f"cannot read {relative}: {exc}")
+            return
+        if file_stat.st_size > options.max_file_size:
+            result.skipped_files += 1
+            return
+        try:
+            with file_path.open("rb") as handle:
+                raw = handle.read(options.max_file_size + 1)
         except OSError as exc:
             result.errors.append(f"cannot read {relative}: {exc}")
             return

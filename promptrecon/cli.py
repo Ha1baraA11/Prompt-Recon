@@ -161,7 +161,7 @@ max_file_size = 2097152
 # [[rule]]
 # id = "internal_token"
 # description = "Internal service token"
-# pattern = "\\bint_[A-Za-z0-9]{24,}\\b"
+# pattern = '\\bint_[A-Za-z0-9]{24,}\\b'
 # severity = "high"
 # confidence = 0.9
 """
@@ -226,6 +226,10 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
     builtins = builtin_rules()
     all_rules = (*builtins, *config.rules)
+    known_ids = {rule.id for rule in builtins} | {rule.id for rule in config.rules}
+    unknown_disabled = sorted(config.disabled_rules - known_ids)
+    if unknown_disabled:
+        print(f"[WARN] Unknown disabled rule(s): {', '.join(unknown_disabled)}")
     disabled_count = sum(rule.id in config.disabled_rules for rule in all_rules)
     active_count = len(all_rules) - disabled_count
     print(

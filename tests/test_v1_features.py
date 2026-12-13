@@ -4,6 +4,7 @@ import os
 import stat
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -17,12 +18,13 @@ from promptrecon.core import (
     fingerprint,
     is_scannable_bytes,
     load_ignore_patterns,
+    match_content,
     scan_content,
     scan_file,
     scan_worktree,
     should_ignore,
 )
-from promptrecon.models import Finding, ScanOptions, ScanResult, Severity
+from promptrecon.models import Finding, Rule, ScanOptions, ScanResult, Severity
 from promptrecon.rules.defaults import builtin_rules
 
 
@@ -405,6 +407,92 @@ def test_config_rejects_invalid_values(tmp_path: Path):
         path.write_text(content)
         with pytest.raises(ValueError):
             load_config(path)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("secret_group", "3"),
+        ("secret_group", "-1"),
+        ("secret_group", "true"),
+        ("pattern", '".*"'),
+        ("confidence", "1.5"),
+        ("confidence", "nan"),
+        ("confidence", "inf"),
+        ("confidence", "true"),
+        ("id", '""'),
+        ("description", '"  "'),
+    ],
+)
+def test_config_strictly_rejects_invalid_custom_rules(tmp_path: Path, field: str, value: str):
+    values = {
+        "id": '"valid_id"',
+        "description": '"Valid description"',
+        "pattern": '"TOKEN-[A-Z]+"',
+        "severity": '"medium"',
+        "confidence": "0.8",
+        "secret_group": "unset",
+    }
+    values[field] = value
+    path = tmp_path / "strict.toml"
+    path.write_text(
+        "[[rule]]\n"
+        + "".join(f"{key} = {item}\n" for key, item in values.items() if item != "unset"),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError):
+        load_config(path)
+
+
+def test_config_rejects_boolean_max_size_and_duplicate_custom_ids(tmp_path: Path):
+    for index, contents in enumerate(("[scan]\nmax_file_size = true\n", '''
+[[rule]]
+id = "same"
+description = "one"
+pattern = "ONE"
+[[rule]]
+id = "same"
+description = "two"
+pattern = "TWO"
+''')):
+        path = tmp_path / f"strict-{index}.toml"
+        path.write_text(contents, encoding="utf-8")
+        with pytest.raises(ValueError):
+            load_config(path)
+
+
+def test_scan_worktree_stats_oversized_file_before_open(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    target = tmp_path / "oversized.txt"
+    target.write_text("x" * 101, encoding="utf-8")
+    original_open = Path.open
+
+    def guarded_open(path: Path, *args: object, **kwargs: object):
+        if path == target:
+            raise AssertionError("oversized file must not be opened")
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", guarded_open)
+    result = scan_worktree(
+        ScanOptions(target, max_file_size=100), builtin_rules(), build_ignore_spec(tmp_path, ()),
+    )
+    assert result.skipped_files == 1
+    assert result.scanned_files == 0
+    assert not result.errors
+
+
+def test_dense_matching_has_exact_lines_and_deduplicates_overlaps():
+    content = "".join(f"TOKEN-{index:04d}\n" for index in range(500))
+    rules = (
+        Rule("token", "token marker", r"TOKEN-[0-9]{4}", Severity.HIGH),
+        Rule("token_prefix", "token prefix", r"TOKEN-[0-9]{2}", Severity.MEDIUM),
+    )
+    started = time.perf_counter()
+    matches = match_content(content, rules)
+    elapsed = time.perf_counter() - started
+    assert elapsed < 1.0
+    assert len(matches) == 500
+    assert [match.line for match in matches] == list(range(1, 501))
+    assert all(match.rule.id == "token" for match in matches)
 
 
 def test_ignore_spec_uses_gitwildmatch(tmp_path: Path):

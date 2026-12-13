@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import math
 import re
 import sys
 from dataclasses import dataclass
@@ -24,6 +25,57 @@ class Config:
     max_file_size: int = 2 * 1024 * 1024
 
 
+_RULE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+
+
+def parse_rule_table(
+    raw_rule: dict[str, object],
+    *,
+    default_severity: str | None = "medium",
+    default_confidence: float = 0.8,
+) -> Rule:
+    """Parse and strictly validate one TOML rule table."""
+    rule_id = raw_rule.get("id")
+    description = raw_rule.get("description")
+    pattern = raw_rule.get("pattern")
+    if not isinstance(rule_id, str) or not rule_id or _RULE_ID.fullmatch(rule_id) is None:
+        raise ValueError("id must be a non-empty string matching [A-Za-z0-9][A-Za-z0-9_.-]*")
+    if not isinstance(description, str) or not description.strip():
+        raise ValueError("description must be a non-empty string")
+    if not isinstance(pattern, str) or not pattern:
+        raise ValueError("pattern must be a non-empty string")
+    try:
+        compiled = re.compile(pattern, re.IGNORECASE | re.MULTILINE)
+    except re.error as exc:
+        raise ValueError(f"invalid pattern for {rule_id}: {exc}") from exc
+    if compiled.search("") is not None:
+        raise ValueError(f"pattern for {rule_id} must not match an empty string")
+
+    raw_severity = raw_rule.get("severity", default_severity)
+    if raw_severity is None:
+        raise ValueError("severity is required")
+    try:
+        severity = Severity(raw_severity)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"invalid severity for {rule_id}: {raw_severity!r}") from exc
+
+    raw_confidence = raw_rule.get("confidence", default_confidence)
+    if isinstance(raw_confidence, bool) or not isinstance(raw_confidence, (int, float)):
+        raise ValueError("confidence must be a finite number between 0.0 and 1.0")
+    confidence = float(raw_confidence)
+    if not math.isfinite(confidence) or not 0.0 <= confidence <= 1.0:
+        raise ValueError("confidence must be a finite number between 0.0 and 1.0")
+
+    secret_group = raw_rule.get("secret_group")
+    if secret_group is not None and (
+        isinstance(secret_group, bool)
+        or not isinstance(secret_group, int)
+        or not 0 <= secret_group <= compiled.groups
+    ):
+        raise ValueError(f"secret_group must be an integer from 0 to {compiled.groups} for {rule_id}")
+    return Rule(rule_id, description, pattern, severity, confidence, secret_group)
+
+
 def load_config(path: Path | None) -> Config:
     if path is None or not path.exists():
         return Config()
@@ -41,24 +93,22 @@ def load_config(path: Path | None) -> Config:
         raise ValueError("scan.exclude must be a list of strings")
     if not isinstance(disabled, list) or not all(isinstance(item, str) for item in disabled):
         raise ValueError("scan.disable_rules must be a list of strings")
-    if not isinstance(max_file_size, int) or max_file_size <= 0:
+    if isinstance(max_file_size, bool) or not isinstance(max_file_size, int) or max_file_size <= 0:
         raise ValueError("scan.max_file_size must be a positive integer")
+    raw_rules = raw.get("rule", [])
+    if not isinstance(raw_rules, list):
+        raise ValueError("[[rule]] must be a list of tables")
     rules: list[Rule] = []
-    for raw_rule in raw.get("rule", []):
+    seen_ids: set[str] = set()
+    for raw_rule in raw_rules:
         if not isinstance(raw_rule, dict):
             raise ValueError("each [[rule]] must be a table")
         try:
-            severity = Severity(raw_rule.get("severity", "medium"))
-            rule = Rule(
-                id=raw_rule["id"], description=raw_rule["description"], pattern=raw_rule["pattern"],
-                severity=severity, confidence=float(raw_rule.get("confidence", 0.8)),
-                secret_group=raw_rule.get("secret_group"),
-            )
-        except (KeyError, TypeError, ValueError) as exc:
+            rule = parse_rule_table(raw_rule)
+        except ValueError as exc:
             raise ValueError(f"invalid custom rule: {exc}") from exc
-        try:
-            re.compile(rule.pattern, re.IGNORECASE | re.MULTILINE)
-        except re.error as exc:
-            raise ValueError(f"invalid pattern for {rule.id}: {exc}") from exc
+        if rule.id in seen_ids:
+            raise ValueError(f"duplicate custom rule id: {rule.id}")
+        seen_ids.add(rule.id)
         rules.append(rule)
     return Config(tuple(excludes), frozenset(disabled), tuple(rules), max_file_size)
