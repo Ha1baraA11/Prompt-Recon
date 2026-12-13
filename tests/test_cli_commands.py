@@ -140,6 +140,110 @@ def test_doctor_recognizes_managed_hook(tmp_path: Path):
     assert "[OK] Pre-commit hook: managed by Prompt-Recon" in result.stdout
 
 
+def test_baseline_prune_default_targets_other_git_project(tmp_path: Path):
+    one = tmp_path / "one"
+    two = tmp_path / "two"
+    _init_git_repo(one)
+    _init_git_repo(two)
+    one_baseline = one / ".promptrecon.baseline.json"
+    one_baseline.write_text('{"version": 1, "entries": ["' + "a" * 64 + '"]}\n', encoding="utf-8", newline="\n")
+    before = one_baseline.read_bytes()
+
+    result = _run("baseline", "prune", "../two", cwd=one)
+
+    assert result.returncode == 2
+    assert "baseline does not exist:" in result.stderr
+    assert one_baseline.read_bytes() == before
+    assert not (two / ".promptrecon.baseline.json").exists()
+
+
+def test_baseline_prune_refuses_explicit_cross_git_project_baseline(tmp_path: Path):
+    one = tmp_path / "one"
+    two = tmp_path / "two"
+    _init_git_repo(one)
+    _init_git_repo(two)
+    one_baseline = one / ".promptrecon.baseline.json"
+    one_baseline.write_text('{"version": 1, "entries": []}\n', encoding="utf-8", newline="\n")
+    before = one_baseline.read_bytes()
+
+    result = _run("baseline", "prune", "../two", "--baseline", "../one/.promptrecon.baseline.json", cwd=one)
+
+    assert result.returncode == 2
+    assert "baseline prune is not allowed across different projects" in result.stderr
+    assert one_baseline.read_bytes() == before
+
+
+def test_baseline_prune_refuses_explicit_cross_non_git_project_baseline(tmp_path: Path):
+    one = tmp_path / "one"
+    two = tmp_path / "two"
+    one.mkdir()
+    two.mkdir()
+    one_baseline = one / ".promptrecon.baseline.json"
+    one_baseline.write_text('{"version": 1, "entries": []}\n', encoding="utf-8", newline="\n")
+    before = one_baseline.read_bytes()
+
+    result = _run("baseline", "prune", str(two), "--baseline", str(one_baseline))
+
+    assert result.returncode == 2
+    assert "baseline prune is not allowed across different projects" in result.stderr
+    assert one_baseline.read_bytes() == before
+
+
+def test_doctor_and_baseline_audit_from_subdirectory_share_project_defaults(tmp_path: Path):
+    project = tmp_path / "project"
+    sub = project / "sub"
+    _init_git_repo(project)
+    sub.mkdir()
+    (project / ".promptrecon.toml").write_text("disable_rules = []\n", encoding="utf-8", newline="\n")
+    (sub / "clean.py").write_text("value = 1\n", encoding="utf-8", newline="\n")
+    baseline = project / ".promptrecon.baseline.json"
+    baseline.write_text('{"version": 1, "entries": []}\n', encoding="utf-8", newline="\n")
+
+    doctor = _run("doctor", ".", cwd=sub)
+    audited = _run("baseline", "audit", ".", cwd=sub)
+
+    assert doctor.returncode == 0
+    assert str(project / ".promptrecon.toml") in doctor.stdout
+    assert str(baseline) in doctor.stdout
+    assert audited.returncode == 0
+    assert "active=0, out_of_scope=0, new=0" in audited.stdout
+
+
+def test_rules_list_discovers_project_config_from_subdirectory(tmp_path: Path):
+    project = tmp_path / "project"
+    sub = project / "sub"
+    _init_git_repo(project)
+    sub.mkdir()
+    disabled_rule = builtin_rules()[0].id
+    (project / ".promptrecon.toml").write_text(
+        f'[scan]\ndisable_rules = ["{disabled_rule}"]\n', encoding="utf-8", newline="\n"
+    )
+
+    listed = _run("rules", "list", "--format", "json", cwd=sub)
+
+    assert listed.returncode == 0
+    rows = json.loads(listed.stdout)
+    assert next(row for row in rows if row["id"] == disabled_rule)["enabled"] is False
+
+
+def test_v1_baseline_audit_and_update_resolve_from_subdirectory(tmp_path: Path):
+    project = tmp_path / "project"
+    sub = project / "sub"
+    _init_git_repo(project)
+    sub.mkdir()
+    (sub / "clean.py").write_text("value = 1\n", encoding="utf-8", newline="\n")
+    baseline = project / ".promptrecon.baseline.json"
+    baseline.write_text('{"version": 1, "entries": []}\n', encoding="utf-8", newline="\n")
+
+    audited = _run("baseline", "audit", ".", cwd=sub)
+    updated = _run("baseline", "update", ".", cwd=project)
+
+    assert audited.returncode == 0
+    assert "Baseline contains 0 fingerprint(s)" in audited.stdout
+    assert updated.returncode == 0
+    assert json.loads(baseline.read_text(encoding="utf-8"))["version"] == 2
+
+
 def test_shared_hook_uses_active_worktree_config_and_index_with_spaces(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):

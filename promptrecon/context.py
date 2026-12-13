@@ -29,7 +29,6 @@ def resolve_scan_context(
     staged: bool = False,
     history: bool = False,
     ref: str | None = None,
-    baseline_command: bool = False,
 ) -> ScanContext:
     """Resolve a target against its Git root or nearest Prompt-Recon project marker."""
     resolved_target = Path(target).resolve()
@@ -79,3 +78,15 @@ def resolve_scan_context(
         is_full_scope=full_scope,
         scope_label=scope_label,
     )
+
+
+def baseline_owner_root(baseline_path: Path) -> Path | None:
+    """Return the project that owns a baseline when its location identifies one."""
+    resolved_path = baseline_path.resolve()
+    parent = resolved_path.parent
+    try:
+        return repo_root(parent).resolve()
+    except (GitError, FileNotFoundError):
+        if (parent / ".promptrecon.toml").exists() or resolved_path.name == ".promptrecon.baseline.json":
+            return parent
+    return None

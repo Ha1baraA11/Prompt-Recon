@@ -19,7 +19,7 @@ from rich.table import Table
 from . import __version__
 from .baseline import BaselineScope, compare_baseline, load_baseline, write_baseline, write_baseline_entries
 from .config import Config, load_config
-from .context import ScanContext, resolve_scan_context
+from .context import ScanContext, baseline_owner_root, resolve_scan_context
 from .core import build_ignore_spec, scan_worktree
 from .git import GitError, pre_commit_hook_path, repo_root, scan_history, scan_staged
 from .models import Rule, ScanOptions, ScanResult, Severity
@@ -290,7 +290,13 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
 
 def cmd_rules_list(args: argparse.Namespace) -> int:
-    config_path = Path(args.config) if args.config else Path(".promptrecon.toml")
+    if args.config:
+        config_path = Path(args.config)
+    else:
+        try:
+            config_path = resolve_scan_context(Path(".")).config_path
+        except (OSError, ValueError):
+            config_path = Path(".promptrecon.toml")
     config = load_config(config_path)
     rules = [
         (rule, "builtin", rule.id not in config.disabled_rules)
@@ -331,18 +337,16 @@ def cmd_rules_list(args: argparse.Namespace) -> int:
 
 
 def cmd_baseline(args: argparse.Namespace) -> int:
-    baseline_path = Path(args.baseline)
     target = Path(getattr(args, "directory", None) or getattr(args, "path", None) or ".")
     staged = bool(getattr(args, "staged", False))
     history = bool(getattr(args, "history", False))
     context = resolve_scan_context(
         target,
         config_arg=getattr(args, "config", None),
-        baseline_arg=baseline_path,
+        baseline_arg=getattr(args, "baseline", None),
         staged=staged,
         history=history,
         ref=getattr(args, "ref", None),
-        baseline_command=True,
     )
     args._scan_context = context
     baseline_path = context.baseline_path
@@ -360,6 +364,13 @@ def cmd_baseline(args: argparse.Namespace) -> int:
             f"baseline prune is not allowed with a {reason}; "
             "run against the full target directory instead"
         )
+    if args.action == "prune" and baseline_path.exists():
+        owner = baseline_owner_root(baseline_path)
+        if owner is not None and owner != context.project_root:
+            raise ValueError(
+                "baseline prune is not allowed across different projects: "
+                f"baseline belongs to {owner}, target project is {context.project_root}"
+            )
 
     result = _scan(args, use_baseline=False)
     if result.errors:
@@ -506,7 +517,7 @@ def build_parser() -> argparse.ArgumentParser:
     baseline = sub.add_parser("baseline", help="create, update, audit, prune, or diff a baseline")
     baseline.add_argument("action", choices=("create", "update", "audit", "prune", "diff"))
     baseline.add_argument("path", nargs="?", default=".")
-    baseline.add_argument("--baseline", default=".promptrecon.baseline.json")
+    baseline.add_argument("--baseline", default=None)
     baseline.add_argument("--force", action="store_true")
     baseline.add_argument("--config")
     baseline.add_argument("--rules-dir")
