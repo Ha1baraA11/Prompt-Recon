@@ -82,6 +82,10 @@ promptrecon --version
 
 `--format` 支持 `console`、`json`、`jsonl`、`csv`、`markdown` 和 `sarif`。机器可读格式需要 `--output`；使用 `--output -` 可将报告写到标准输出。`--min-severity` 会在报告和退出状态判断前过滤命中。`--fail-on` 会在出现该级别或更高级别的命中时返回退出码 1；未指定时，任何报告中的命中都会返回 1。
 
+## 报告输出
+
+文件报告以原子方式写入。Prompt-Recon 拒绝覆盖扫描输入、配置或 baseline 文件，以及 `.git/` 内的路径。
+
 ### 退出码
 
 | 代码 | 含义 |
@@ -107,6 +111,8 @@ promptrecon baseline diff .
 - `audit` 报告有效、过期和新增命中的数量；存在新命中时返回 1。
 - `prune` 移除过期条目，同时让新发现的命中继续保持未纳入 baseline。
 - `diff` 报告有效、过期和新增指纹的差异，不会修改 baseline。
+
+`prune` 需要完整目录扫描；暂存区、历史或单文件扫描时会拒绝执行。部分范围的 `update` 会保留扫描范围之外的条目。
 
 默认文件是 `.promptrecon.baseline.json`；可用 `--baseline path/to/baseline.json` 指定其他路径。Baseline 命令也可以通过 `--staged` 或 `--history --ref main` 扫描暂存内容或 Git 历史。
 
@@ -156,7 +162,11 @@ promptrecon patch settings.py --line 12 --env-var SERVICE_TOKEN
 promptrecon patch settings.py --line 12 --env-var SERVICE_TOKEN --apply
 ```
 
-写入前，`--apply` 会通过 `ast.parse` 和 `compile` 校验结果。需要时，修复器会在 shebang、编码声明、模块文档字符串和 `__future__` 导入之后安全插入模块级 `import os`。它以原子方式写入，同时保留文件权限和原有换行符。替换内容不会复制原始值。
+写入前，`--apply` 会通过 `ast.parse` 和 `compile` 校验结果，并检查导入的作用域与顺序。预览会隐藏行尾注释，实际写入会保留注释。程序会比较文件与预览时记录的 SHA-256；如果文件已变更则中止。需要时，修复器会在 shebang、编码声明、模块文档字符串和 `__future__` 导入之后安全插入模块级 `import os`。它以原子方式写入，同时保留文件权限和原有换行符。替换内容不会复制原始值。
+
+## Git Hooks
+
+`promptrecon hook install` 和 `uninstall` 会遵循 Git 配置的 `core.hooksPath`，也支持链接工作树中的 hooks 路径。
 
 ## GitHub Actions 与 SARIF
 

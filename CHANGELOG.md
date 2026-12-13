@@ -3,6 +3,9 @@
 ## 1.1.0 - 2026-12-13
 
 - Hardened scan reliability with target validation, clearer incomplete-scan errors, single-file scanning, and atomic baseline/config/remediation writes. Corrected baseline update semantics and added baseline audit, diff, and prune operations.
+- Hardened report and baseline safety: reports write atomically and cannot overwrite scan inputs, configs, baselines, `.git/` paths, symlinks, or hardlinks; `prune` is refused for staged, history, and single-file scans, while partial-scope `update` preserves out-of-scope entries.
+- Made AST remediation validate import scope and ordering, redact trailing comments from previews while preserving comments on disk, and reject apply when a SHA-256 check detects edits since preview. Git history now resolves renamed paths with per-path introducing commits and single-pass blob matching; hooks honor `core.hooksPath` and Git worktrees.
+- Fixed the `init` TOML literal regex template and unified strict rule/config validation, including `secret_group` bounds, non-boolean integer checks, empty-match rejection, and `doctor` warnings for unknown `disable_rules`. Bounded worktree reads and indexed match lookup with `bisect`.
 - Reworked built-in detection as packaged TOML catalogs and expanded the offline catalog to 34 rules across AI providers, Git hosting, cloud and infrastructure, databases, messaging, deployment, and generic configuration. Added overlapping-match deduplication, PEM fingerprinting, and consistent redaction.
 - Improved Git history performance by batching staged and historical blob reads through `git cat-file --batch` and resolving introducing commits lazily only for matching objects.
 - Added `init`, `doctor`, and `rules list`; added single-file scans, `--min-severity`, `--fail-on`, `--verbose`, `--quiet`, and clearer `--version` support.

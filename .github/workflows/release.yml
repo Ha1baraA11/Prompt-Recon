@@ -6,7 +6,10 @@ on:
 
 permissions:
   contents: read
-  id-token: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   verify:
@@ -60,10 +63,18 @@ jobs:
           "$RUNNER_TEMP/promptrecon-smoke/bin/python" -m pip install dist/*.whl
           "$RUNNER_TEMP/promptrecon-smoke/bin/promptrecon" --version
           "$RUNNER_TEMP/promptrecon-smoke/bin/promptrecon" rules list --format json
+      - name: Generate build checksums
+        run: |
+          mkdir -p checksums
+          sha256sum dist/*.whl dist/*.tar.gz > checksums/SHA256SUMS.txt
       - uses: actions/upload-artifact@v4
         with:
           name: promptrecon-${{ github.ref_name }}
           path: dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: promptrecon-${{ github.ref_name }}-checksums
+          path: checksums/SHA256SUMS.txt
 
   publish:
     needs: build

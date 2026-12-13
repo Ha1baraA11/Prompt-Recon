@@ -82,6 +82,10 @@ promptrecon --version
 
 The supported `--format` values are `console`, `json`, `jsonl`, `csv`, `markdown`, and `sarif`. Machine-readable formats require `--output`; use `--output -` to write the report to standard output. `--min-severity` filters findings before they are reported and considered for the exit status. `--fail-on` makes findings at that severity or higher return exit code 1; without it, any reported finding returns 1.
 
+## Report Output
+
+File reports are written atomically. Prompt-Recon refuses to overwrite scan inputs, configuration or baseline files, and paths inside `.git/`.
+
 ### Exit codes
 
 | Code | Meaning |
@@ -107,6 +111,8 @@ promptrecon baseline diff .
 - `audit` reports active, stale, and new findings; it returns 1 when new findings are present.
 - `prune` removes stale entries while leaving newly discovered findings unbaselined.
 - `diff` reports the active, stale, and new fingerprint delta without modifying the baseline.
+
+`prune` requires a full directory scan and is refused for staged, history, or single-file scans. Partial-scope `update` preserves entries outside the scanned scope.
 
 The default path is `.promptrecon.baseline.json`; select another with `--baseline path/to/baseline.json`. Baseline commands can also scan staged content or Git history using `--staged` or `--history --ref main`.
 
@@ -156,7 +162,11 @@ promptrecon patch settings.py --line 12 --env-var SERVICE_TOKEN
 promptrecon patch settings.py --line 12 --env-var SERVICE_TOKEN --apply
 ```
 
-Before writing, `--apply` validates the result with `ast.parse` and `compile`. When needed, the patcher inserts a module-level `import os` after a shebang, encoding declaration, module docstring, and any `__future__` imports. It writes atomically while preserving file permissions and existing line endings. The patcher does not copy the original value into the replacement.
+Before writing, `--apply` validates the result with `ast.parse` and `compile`, including safe import scope and ordering. Previews redact trailing comments while the applied file preserves them. Apply checks the file's SHA-256 against the preview and aborts if it changed. When needed, the patcher inserts a module-level `import os` after a shebang, encoding declaration, module docstring, and any `__future__` imports. It writes atomically while preserving file permissions and existing line endings. The patcher does not copy the original value into the replacement.
+
+## Git Hooks
+
+`promptrecon hook install` and `uninstall` resolve Git's configured `core.hooksPath`, including hooks stored for linked worktrees.
 
 ## GitHub Actions and SARIF
 
