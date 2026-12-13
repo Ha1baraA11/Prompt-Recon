@@ -210,6 +210,20 @@ def test_baseline_mutations_refuse_sibling_git_project_baseline(
     assert one_baseline.read_bytes() == before
 
 
+def test_baseline_update_refuses_nonexistent_sibling_git_project_baseline(tmp_path: Path):
+    repo_a = tmp_path / "repo_a"
+    repo_b = tmp_path / "repo_b"
+    _init_git_repo(repo_a)
+    _init_git_repo(repo_b)
+    baseline = repo_a / ".promptrecon.baseline.json"
+
+    result = _run("baseline", "update", str(repo_b), "--baseline", str(baseline), cwd=repo_b)
+
+    assert result.returncode == 2
+    assert "baseline update is not allowed across different projects" in result.stderr
+    assert not baseline.exists()
+
+
 @pytest.mark.parametrize("action", ["audit", "diff"])
 def test_baseline_read_only_actions_allow_sibling_git_project_baseline(tmp_path: Path, action: str):
     one = tmp_path / "one"
