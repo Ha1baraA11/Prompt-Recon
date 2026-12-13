@@ -12,12 +12,54 @@ from pathlib import Path
 
 from .models import Finding
 
-BASELINE_VERSION = 1
+BASELINE_VERSION = 2
+
+
+@dataclass(frozen=True)
+class BaselineScope:
+    type: str
+    target: str = "."
+    ref: str | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.type, str) or self.type not in {"worktree", "staged", "history"}:
+            raise ValueError("invalid baseline scope type")
+        if (
+            not self.target
+            or self.target.startswith("/")
+            or (len(self.target) >= 3 and self.target[1] == ":" and self.target[2] == "/")
+            or "\\" in self.target
+            or any(part == ".." for part in self.target.split("/"))
+        ):
+            raise ValueError("invalid baseline scope target")
+        if self.ref is not None and not isinstance(self.ref, str):
+            raise ValueError("invalid baseline scope ref")
+
+    def to_dict(self) -> dict[str, str]:
+        result = {"type": self.type, "target": self.target}
+        if self.ref is not None:
+            result["ref"] = self.ref
+        return result
+
+    @classmethod
+    def from_dict(cls, value: object) -> BaselineScope:
+        if not isinstance(value, dict) or set(value) - {"type", "target", "ref"}:
+            raise ValueError("invalid baseline scope")
+        scope_type = value.get("type")
+        target = value.get("target")
+        ref = value.get("ref")
+        if not isinstance(scope_type, str) or scope_type not in {"worktree", "staged", "history"} or not isinstance(target, str):
+            raise ValueError("invalid baseline scope")
+        if ref is not None and not isinstance(ref, str):
+            raise ValueError("invalid baseline scope ref")
+        return cls(scope_type, target, ref)
 
 
 @dataclass(frozen=True)
 class Baseline:
     entries: frozenset[str]
+    scope: BaselineScope | None = None
+    version: int = BASELINE_VERSION
 
     def contains(self, finding: Finding) -> bool:
         return finding.fingerprint in self.entries
@@ -48,15 +90,23 @@ def load_baseline(path: Path | None, *, require_exists: bool = False) -> Baselin
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         raise ValueError(f"invalid baseline {path}: {exc}") from exc
-    if not isinstance(payload, dict) or payload.get("version") != BASELINE_VERSION or not isinstance(payload.get("entries"), list):
+    if not isinstance(payload, dict) or payload.get("version") not in (1, BASELINE_VERSION) or not isinstance(payload.get("entries"), list):
         raise ValueError(f"unsupported baseline format: {path}")
     entries = payload["entries"]
     if not all(isinstance(entry, str) and len(entry) == 64 for entry in entries):
         raise ValueError(f"invalid baseline fingerprints: {path}")
-    return Baseline(frozenset(entries))
+    scope = None
+    if payload["version"] == BASELINE_VERSION and "scope" in payload and payload["scope"] is not None:
+        try:
+            scope = BaselineScope.from_dict(payload["scope"])
+        except ValueError as exc:
+            raise ValueError(f"invalid baseline scope: {path}") from exc
+    return Baseline(frozenset(entries), scope=scope, version=payload["version"])
 
 
-def write_baseline_entries(path: Path, entries: Iterable[str], *, force: bool = False) -> None:
+def write_baseline_entries(
+    path: Path, entries: Iterable[str], *, force: bool = False, scope: BaselineScope | None = None
+) -> None:
     if path.exists() and not force:
         raise FileExistsError(f"baseline already exists: {path}; use --force to replace it")
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -66,6 +116,8 @@ def write_baseline_entries(path: Path, entries: Iterable[str], *, force: bool = 
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "entries": sorted(set(entries)),
     }
+    if scope is not None:
+        payload["scope"] = scope.to_dict()
     temporary_path: Path | None = None
     try:
         with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False) as handle:
@@ -84,5 +136,7 @@ def write_baseline_entries(path: Path, entries: Iterable[str], *, force: bool = 
         raise
 
 
-def write_baseline(path: Path, findings: Iterable[Finding], *, force: bool = False) -> None:
-    write_baseline_entries(path, (finding.fingerprint for finding in findings), force=force)
+def write_baseline(
+    path: Path, findings: Iterable[Finding], *, force: bool = False, scope: BaselineScope | None = None
+) -> None:
+    write_baseline_entries(path, (finding.fingerprint for finding in findings), force=force, scope=scope)

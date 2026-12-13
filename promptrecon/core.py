@@ -199,6 +199,11 @@ def scan_worktree(options: ScanOptions, rules: Iterable[Rule], ignore_spec: path
         raise ValueError(f"scan target does not exist: {target}")
 
     root = target.resolve()
+    base_root = (options.project_root or (root.parent if root.is_file() else root)).resolve()
+    try:
+        root.relative_to(base_root)
+    except ValueError as exc:
+        raise ValueError(f"scan target is outside project root: {target}") from exc
     result = ScanResult()
 
     def scan_path(file_path: Path, relative: str, *, explicit: bool = False) -> None:
@@ -231,7 +236,7 @@ def scan_worktree(options: ScanOptions, rules: Iterable[Rule], ignore_spec: path
 
     if root.is_file():
         # An explicitly requested file is scanned regardless of ignore rules.
-        scan_path(root, root.name, explicit=True)
+        scan_path(root, root.relative_to(base_root).as_posix(), explicit=True)
         return result
     if not root.is_dir():
         raise ValueError(f"scan target is not a file or directory: {target}")
@@ -246,13 +251,13 @@ def scan_worktree(options: ScanOptions, rules: Iterable[Rule], ignore_spec: path
             dirname
             for dirname in dirnames
             if not (current / dirname).is_symlink()
-            and not ignore_spec.match_file((current / dirname).relative_to(root).as_posix() + "/")
+            and not ignore_spec.match_file((current / dirname).relative_to(base_root).as_posix() + "/")
         ]
         for filename in filenames:
             file_path = current / filename
             if file_path.is_symlink() or not file_path.is_file():
                 continue
-            relative = file_path.relative_to(root).as_posix()
+            relative = file_path.relative_to(base_root).as_posix()
             scan_path(file_path, relative)
     return result
 

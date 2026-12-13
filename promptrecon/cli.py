@@ -16,8 +16,9 @@ from rich.console import Console
 from rich.table import Table
 
 from . import __version__
-from .baseline import compare_baseline, load_baseline, write_baseline, write_baseline_entries
+from .baseline import BaselineScope, compare_baseline, load_baseline, write_baseline, write_baseline_entries
 from .config import Config, load_config
+from .context import ScanContext, resolve_scan_context
 from .core import build_ignore_spec, scan_worktree
 from .git import GitError, pre_commit_hook_path, repo_root, scan_history, scan_staged
 from .models import Rule, ScanOptions, ScanResult, Severity
@@ -35,18 +36,24 @@ def _rules(config, rules_dir: str | None) -> tuple[Rule, ...]:
 
 def _scan_with_rules(args: argparse.Namespace, *, use_baseline: bool = True) -> tuple[ScanResult, tuple[Rule, ...]]:
     target = Path(getattr(args, "directory", None) or getattr(args, "path", None) or ".")
-    if not target.exists():
-        raise ValueError(f"scan target does not exist: {target}")
-    if not target.is_file() and not target.is_dir():
-        raise ValueError(f"scan target is not a file or directory: {target}")
-    config_root = target.parent if target.is_file() else target
-    config_path = Path(args.config) if args.config else config_root / ".promptrecon.toml"
+    context = getattr(args, "_scan_context", None)
+    if context is None:
+        context = resolve_scan_context(
+            target,
+            config_arg=getattr(args, "config", None),
+            baseline_arg=getattr(args, "baseline", None),
+            staged=bool(getattr(args, "staged", False)),
+            history=bool(getattr(args, "history", False)),
+            ref=getattr(args, "ref", None),
+        )
+        args._scan_context = context
+    config_path = context.config_path
     config = load_config(config_path)
     baseline = load_baseline(Path(args.baseline)) if use_baseline and args.baseline else None
-    options = ScanOptions(root=target, max_file_size=config.max_file_size, source="worktree")
+    options = ScanOptions(root=context.target, max_file_size=config.max_file_size, source=context.source, project_root=context.project_root)
     rules = _rules(config, args.rules_dir)
-    ignore_spec = build_ignore_spec(config_root, list(config.excludes))
-    git_root = config_root
+    ignore_spec = build_ignore_spec(context.project_root, list(config.excludes))
+    git_root = context.project_root
     if args.staged:
         result = scan_staged(git_root, options, rules, ignore_spec, baseline)
     elif args.history:
@@ -64,8 +71,8 @@ def _scan(args: argparse.Namespace, *, use_baseline: bool = True) -> ScanResult:
 def cmd_scan(args: argparse.Namespace) -> int:
     result, rules = _scan_with_rules(args)
     target = Path(args.directory or args.path or ".")
-    config_root = target.parent if target.is_file() else target
-    config_path = Path(args.config) if args.config else config_root / ".promptrecon.toml"
+    context: ScanContext = args._scan_context
+    config_path = context.config_path
     protected_paths: list[Path] = []
     if target.is_file():
         protected_paths.append(target)
@@ -73,14 +80,11 @@ def cmd_scan(args: argparse.Namespace) -> int:
         protected_paths.append(config_path)
     if args.baseline:
         protected_paths.append(Path(args.baseline))
-    default_baseline_path = config_root / ".promptrecon.baseline.json"
+    default_baseline_path = context.project_root / ".promptrecon.baseline.json"
     if default_baseline_path.exists():
         protected_paths.append(default_baseline_path)
 
-    if args.staged or args.history:
-        finding_root = repo_root(config_root)
-    else:
-        finding_root = config_root
+    finding_root = context.project_root
     protected_paths.extend(finding_root / finding.path for finding in result.findings)
 
     if args.min_severity:
@@ -114,8 +118,8 @@ def cmd_scan(args: argparse.Namespace) -> int:
 
 def _print_scan_diagnostics(args: argparse.Namespace, result: ScanResult, rules: tuple[Rule, ...]) -> None:
     target = Path(args.directory or args.path or ".")
-    config_root = target.parent if target.is_file() else target
-    config_path = Path(args.config) if args.config else config_root / ".promptrecon.toml"
+    context: ScanContext = args._scan_context
+    config_path = context.config_path
     if args.staged:
         mode = "staged"
     elif args.history:
@@ -185,6 +189,9 @@ max_file_size = 2097152
 
 def cmd_doctor(args: argparse.Namespace) -> int:
     target = Path(args.path)
+    context = None
+    if target.exists() and (target.is_file() or target.is_dir()):
+        context = resolve_scan_context(target, config_arg=args.config, baseline_arg=args.baseline)
     errors = 0
     print(
         f"[OK] Prompt-Recon {__version__} on Python "
@@ -196,8 +203,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         print(f"[ERROR] Target: {target} does not exist")
         errors += 1
 
-    config_root = target.parent if target.is_file() else target
-    config_path = Path(args.config) if args.config else config_root / ".promptrecon.toml"
+    config_root = context.project_root if context is not None else (target.parent if target.is_file() else target)
+    config_path = context.config_path if context is not None else (Path(args.config) if args.config else config_root / ".promptrecon.toml")
     try:
         config = load_config(config_path)
     except (OSError, ValueError) as exc:
@@ -210,7 +217,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         else:
             print(f"[OK] Config: using defaults (no file at {config_path})")
 
-    baseline_path = Path(args.baseline) if args.baseline else config_root / ".promptrecon.baseline.json"
+    baseline_path = context.baseline_path if context is not None else (Path(args.baseline) if args.baseline else config_root / ".promptrecon.baseline.json")
     try:
         baseline = load_baseline(baseline_path)
     except (OSError, ValueError) as exc:
@@ -323,24 +330,30 @@ def cmd_baseline(args: argparse.Namespace) -> int:
     target = Path(getattr(args, "directory", None) or getattr(args, "path", None) or ".")
     staged = bool(getattr(args, "staged", False))
     history = bool(getattr(args, "history", False))
-    partial_scope = staged or history or target.is_file()
-    if staged:
-        scope_label = "staged"
-    elif history:
-        scope_label = "history"
-    else:
-        scope_label = "single-file"
-    if args.action == "prune" and partial_scope:
-        raise ValueError(
-            f"baseline prune is not allowed with a partial scan scope ({scope_label}); "
-            "run against the full target directory instead"
-        )
-
-    existing = None
+    context = resolve_scan_context(
+        target,
+        config_arg=getattr(args, "config", None),
+        baseline_arg=baseline_path,
+        staged=staged,
+        history=history,
+        ref=getattr(args, "ref", None),
+        baseline_command=True,
+    )
+    args._scan_context = context
+    baseline_path = context.baseline_path
+    current_scope = BaselineScope(context.source, context.relative_target, context.ref)
+    partial_scope = not context.is_full_scope
+    scope_label = context.scope_label
     if args.action in ("update", "audit", "prune", "diff"):
-        existing = load_baseline(
-            baseline_path,
-            require_exists=args.action in ("audit", "prune", "diff"),
+        existing = load_baseline(baseline_path, require_exists=args.action in ("audit", "prune", "diff"))
+    else:
+        existing = None
+    scope_mismatch = existing is not None and existing.scope is not None and existing.scope != current_scope
+    if args.action == "prune" and (partial_scope or scope_mismatch):
+        reason = f"partial scan scope ({scope_label})" if partial_scope else "baseline scope mismatch"
+        raise ValueError(
+            f"baseline prune is not allowed with a {reason}; "
+            "run against the full target directory instead"
         )
 
     result = _scan(args, use_baseline=False)
@@ -350,16 +363,18 @@ def cmd_baseline(args: argparse.Namespace) -> int:
         return 2
 
     if args.action == "create":
-        write_baseline(baseline_path, result.findings, force=args.force)
+        write_baseline(baseline_path, result.findings, force=args.force, scope=current_scope)
         print(f"Wrote {len({finding.fingerprint for finding in result.findings})} fingerprint(s) to {baseline_path}.")
         return 0
 
     assert existing is not None
     diff = compare_baseline(existing, result.findings)
     if args.action == "update":
-        entries = (existing.entries | diff.added) if partial_scope else (diff.active | diff.added)
-        write_baseline_entries(baseline_path, entries, force=True)
-        if partial_scope:
+        partial_update = partial_scope or scope_mismatch
+        entries = (existing.entries | diff.added) if partial_update else (diff.active | diff.added)
+        saved_scope = existing.scope if partial_update and existing.scope is not None else current_scope
+        write_baseline_entries(baseline_path, entries, force=True, scope=saved_scope)
+        if partial_update:
             print(
                 f"Updated baseline ({scope_label} scope): wrote {len(entries)} fingerprint(s); "
                 f"retained={len(existing.entries)}, added={len(diff.added)}, "
@@ -373,7 +388,7 @@ def cmd_baseline(args: argparse.Namespace) -> int:
             )
         return 0
     if args.action == "prune":
-        write_baseline_entries(baseline_path, diff.active, force=True)
+        write_baseline_entries(baseline_path, diff.active, force=True, scope=current_scope)
         print(
             f"Pruned {len(diff.stale)} stale fingerprint(s); "
             f"active/remaining={len(diff.active)}; "
@@ -381,7 +396,7 @@ def cmd_baseline(args: argparse.Namespace) -> int:
         )
         return 0
     if args.action == "audit":
-        if partial_scope:
+        if partial_scope or scope_mismatch:
             print(
                 f"Baseline contains {len(existing.entries)} fingerprint(s); "
                 f"active={len(diff.active)}, out_of_scope={len(diff.stale)}, new={len(diff.added)}."

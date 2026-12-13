@@ -90,3 +90,4 @@ class ScanOptions:
     root: Path
     max_file_size: int = 2 * 1024 * 1024
     source: str = "worktree"
+    project_root: Path | None = None

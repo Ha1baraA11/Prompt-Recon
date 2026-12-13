@@ -11,8 +11,16 @@ import pytest
 
 import promptrecon.baseline as baseline_module
 import promptrecon.cli as cli_module
-from promptrecon.baseline import Baseline, compare_baseline, load_baseline, write_baseline, write_baseline_entries
+from promptrecon.baseline import (
+    Baseline,
+    BaselineScope,
+    compare_baseline,
+    load_baseline,
+    write_baseline,
+    write_baseline_entries,
+)
 from promptrecon.config import load_config
+from promptrecon.context import resolve_scan_context
 from promptrecon.core import (
     build_ignore_spec,
     fingerprint,
@@ -46,12 +54,70 @@ def test_baseline_contains_fingerprints_only(tmp_path: Path):
     assert load_baseline(path).contains(finding)
 
 
+def test_v1_baseline_loads_and_writes_as_v2_with_relative_scope(tmp_path: Path):
+    path = tmp_path / "baseline.json"
+    path.write_text(json.dumps({"version": 1, "entries": ["a" * 64]}), encoding="utf-8")
+    legacy = load_baseline(path)
+    assert legacy.version == 1
+    assert legacy.scope is None
+    write_baseline_entries(path, legacy.entries, force=True, scope=BaselineScope("worktree", "sub"))
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    assert payload["version"] == 2
+    assert payload["scope"] == {"type": "worktree", "target": "sub"}
+    assert str(tmp_path) not in path.read_text(encoding="utf-8")
+    assert load_baseline(path).scope == BaselineScope("worktree", "sub")
+
+
+def test_scan_context_discovers_git_and_marker_roots(tmp_path: Path):
+    repo = tmp_path / "repo"
+    sub = repo / "sub"
+    sub.mkdir(parents=True)
+    _init_baseline_test_repo(repo)
+    source = sub / "file.py"
+    source.write_text("x = 1\n", encoding="utf-8")
+    context = resolve_scan_context(source)
+    assert context.project_root == repo.resolve()
+    assert context.relative_target == "sub/file.py"
+    assert context.scope_label == "single-file"
+    assert context.config_path == repo / ".promptrecon.toml"
+
+    marked = tmp_path / "marked"
+    nested = marked / "nested"
+    nested.mkdir(parents=True)
+    (marked / ".promptrecon.baseline.json").write_text('{"version": 1, "entries": []}\n', encoding="utf-8")
+    nested_file = nested / "sample.py"
+    nested_file.write_text("x = 1\n", encoding="utf-8")
+    marked_context = resolve_scan_context(nested_file)
+    assert marked_context.project_root == marked.resolve()
+    assert marked_context.relative_target == "nested/sample.py"
+    assert marked_context.baseline_path == marked / ".promptrecon.baseline.json"
+
+
+def test_full_subdirectory_and_single_file_scans_share_paths_and_fingerprints(tmp_path: Path):
+    project = tmp_path / "project"
+    sub = project / "sub"
+    sub.mkdir(parents=True)
+    source = sub / "secret.py"
+    secret = "identical-secret-value-1234"  # promptrecon: allow
+    _write_test_secret(source, secret)
+    rules = builtin_rules()
+    ignore = build_ignore_spec(project, ())
+    scans = (
+        scan_worktree(ScanOptions(project, project_root=project), rules, ignore),
+        scan_worktree(ScanOptions(sub, project_root=project), rules, ignore),
+        scan_worktree(ScanOptions(source, project_root=project), rules, ignore),
+    )
+    findings = [next(item for item in result.findings if item.path == "sub/secret.py") for result in scans]
+    assert {item.path for item in findings} == {"sub/secret.py"}
+    assert len({item.fingerprint for item in findings}) == 1
+
+
 def test_baseline_rejects_bad_files_and_requires_force(tmp_path: Path):
     path = tmp_path / "baseline.json"
     path.write_text("not json")
     with pytest.raises(ValueError):
         load_baseline(path)
-    path.write_text(json.dumps({"version": 2, "entries": []}))
+    path.write_text(json.dumps({"version": 3, "entries": []}))
     with pytest.raises(ValueError):
         load_baseline(path)
     finding = Finding("demo", "a.py", 1, Severity.HIGH, 1.0, "[REDACTED]", "a" * 64)
@@ -296,6 +362,84 @@ def test_baseline_prune_staged_refuses_without_changing_full_scope_baseline(tmp_
     assert baseline.read_bytes() == before
     assert audited.returncode == 0
     assert "active=2, stale=0, new=0" in audited.stdout
+
+
+def test_baseline_prune_subdirectory_refuses_without_changing_full_scope_baseline(tmp_path: Path):
+    repo = tmp_path / "repo"
+    _init_baseline_test_repo(repo)
+    _write_test_secret(repo / "root.py")
+    sub = repo / "sub"
+    sub.mkdir()
+    _write_test_secret(sub / "nested.py", "another-secret-value-5678")
+    created = subprocess.run(
+        [sys.executable, "-m", "promptrecon", "baseline", "create", "."],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+    )
+    baseline = repo / ".promptrecon.baseline.json"
+    before = baseline.read_bytes()
+
+    pruned = subprocess.run(
+        [sys.executable, "-m", "promptrecon", "baseline", "prune", "sub"],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+    )
+
+    assert created.returncode == 0
+    assert pruned.returncode == 2
+    assert "partial scan scope (subdirectory)" in pruned.stderr
+    assert baseline.read_bytes() == before
+
+
+def test_baseline_non_git_subdirectory_prune_refused_and_single_file_audit_matches(tmp_path: Path):
+    demo = tmp_path / "demo"
+    sub = demo / "sub"
+    sub.mkdir(parents=True)
+    _write_test_secret(demo / "a.py", "demo-secret-root-123456")
+    _write_test_secret(sub / "b.py", "demo-secret-nested-5678")
+
+    created = subprocess.run(
+        [sys.executable, "-m", "promptrecon", "baseline", "create", "."],
+        cwd=demo,
+        capture_output=True,
+        text=True,
+    )
+    baseline = demo / ".promptrecon.baseline.json"
+    before = baseline.read_bytes()
+    payload = json.loads(before)
+
+    pruned = subprocess.run(
+        [sys.executable, "-m", "promptrecon", "baseline", "prune", "sub"],
+        cwd=demo,
+        capture_output=True,
+        text=True,
+    )
+    audited_single = subprocess.run(
+        [sys.executable, "-m", "promptrecon", "baseline", "audit", "sub/b.py"],
+        cwd=demo,
+        capture_output=True,
+        text=True,
+    )
+    audited_sub = subprocess.run(
+        [sys.executable, "-m", "promptrecon", "baseline", "audit", "sub"],
+        cwd=demo,
+        capture_output=True,
+        text=True,
+    )
+
+    assert created.returncode == 0
+    assert payload["version"] == 2
+    assert payload["scope"] == {"type": "worktree", "target": "."}
+    assert len(payload["entries"]) == 2
+    assert pruned.returncode == 2
+    assert "partial scan scope (subdirectory)" in pruned.stderr
+    assert baseline.read_bytes() == before
+    assert audited_single.returncode == 0
+    assert "active=1, out_of_scope=1, new=0" in audited_single.stdout
+    assert audited_sub.returncode == 0
+    assert "active=1, out_of_scope=1, new=0" in audited_sub.stdout
 
 
 def test_baseline_prune_refuses_single_file_and_history_scopes(tmp_path: Path):

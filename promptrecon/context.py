@@ -1,0 +1,81 @@
+"""Resolve scan targets and their stable project-level context."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+
+from .git import GitError, repo_root
+
+
+@dataclass(frozen=True)
+class ScanContext:
+    project_root: Path
+    target: Path
+    relative_target: str
+    config_path: Path
+    baseline_path: Path
+    source: str
+    ref: str | None
+    is_full_scope: bool
+    scope_label: str
+
+
+def resolve_scan_context(
+    target: Path,
+    *,
+    config_arg: Path | str | None = None,
+    baseline_arg: Path | str | None = None,
+    staged: bool = False,
+    history: bool = False,
+    ref: str | None = None,
+    baseline_command: bool = False,
+) -> ScanContext:
+    """Resolve a target against its Git root or nearest Prompt-Recon project marker."""
+    resolved_target = Path(target).resolve()
+    if not resolved_target.exists() or not (resolved_target.is_file() or resolved_target.is_dir()):
+        raise ValueError(f"scan target does not exist: {target}")
+    start_dir = resolved_target.parent if resolved_target.is_file() else resolved_target
+
+    project_root: Path | None = None
+    try:
+        project_root = repo_root(start_dir).resolve()
+    except (GitError, FileNotFoundError):
+        pass
+
+    ancestors = (start_dir, *start_dir.parents)
+    if project_root is None:
+        for ancestor in ancestors:
+            if (ancestor / ".promptrecon.toml").exists() or (ancestor / ".promptrecon.baseline.json").exists():
+                project_root = ancestor
+                break
+
+    if project_root is None:
+        project_root = start_dir
+
+    relative_target = "." if resolved_target == project_root else resolved_target.relative_to(project_root).as_posix()
+    source = "staged" if staged else "history" if history else "worktree"
+    full_scope = source == "worktree" and resolved_target == project_root
+    if staged:
+        scope_label = "staged"
+    elif history:
+        scope_label = "history"
+    elif resolved_target.is_file():
+        scope_label = "single-file"
+    elif resolved_target != project_root:
+        scope_label = "subdirectory"
+    else:
+        scope_label = "worktree"
+    config_path = Path(config_arg) if config_arg is not None else project_root / ".promptrecon.toml"
+    baseline_path = Path(baseline_arg) if baseline_arg is not None else project_root / ".promptrecon.baseline.json"
+    return ScanContext(
+        project_root=project_root,
+        target=resolved_target,
+        relative_target=relative_target,
+        config_path=config_path,
+        baseline_path=baseline_path,
+        source=source,
+        ref=ref if history else None,
+        is_full_scope=full_scope,
+        scope_label=scope_label,
+    )
