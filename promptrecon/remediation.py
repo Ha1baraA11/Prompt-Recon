@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import ast
+import copy
 import hashlib
 import os
 import re
+import stat
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -24,6 +26,8 @@ class PatchPreview:
     patched_text: str
     diff_preview: str
     source_sha256: str
+    st_dev: int | None = None
+    st_ino: int | None = None
 
 
 _ENV_VAR_RE = re.compile(r"^[A-Z_][A-Z0-9_]*$")
@@ -45,6 +49,113 @@ def _validate_patched_text(text: str, filename: str) -> None:
     except (SyntaxError, TypeError, ValueError) as exc:
         message = exc.msg if isinstance(exc, SyntaxError) else str(exc)
         raise ValueError(f"patched Python source is invalid: {message}") from exc
+
+
+def _physical_lines(text: str) -> list[str]:
+    """Split source only at Python physical line endings, preserving them."""
+    lines: list[str] = []
+    start = 0
+    index = 0
+    while index < len(text):
+        if text[index] == "\r":
+            end = index + 1
+            if end < len(text) and text[end] == "\n":
+                end += 1
+            lines.append(text[start:end])
+            start = end
+            index = end
+        elif text[index] == "\n":
+            end = index + 1
+            lines.append(text[start:end])
+            start = end
+            index = end
+        else:
+            index += 1
+    if start < len(text):
+        lines.append(text[start:])
+    return lines
+
+
+def _preferred_newline(text: str) -> str:
+    match = re.search(r"\r\n|\r|\n", text)
+    return match.group(0) if match is not None else "\n"
+
+
+def _verify_semantic_patch(
+    original_text: str,
+    patched_text: str,
+    filename: str,
+    *,
+    line_number: int,
+    env_var: str,
+    added_import: bool,
+    import_line: int | None,
+) -> None:
+    """Ensure the patch changes only the selected assignment and optional import."""
+    original_tree = _parse_source(original_text, filename)
+    patched_tree = _parse_source(patched_text, filename)
+    candidates = [
+        node for node in ast.walk(original_tree)
+        if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.lineno == line_number
+    ]
+    # The planner accepts exactly one simple, single-line assignment on this line.
+    candidates = [
+        node for node in candidates
+        if node.lineno == node.end_lineno
+        and node.value is not None
+        and isinstance(node.value, ast.Constant)
+        and isinstance(node.value.value, str)
+        and (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            or isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+        )
+    ]
+    if len(candidates) != 1:
+        raise ValueError("cannot verify patched assignment semantics")
+
+    expected_tree = copy.deepcopy(original_tree)
+    expected_candidates = [
+        node for node in ast.walk(expected_tree)
+        if isinstance(node, (ast.Assign, ast.AnnAssign))
+        and node.lineno == candidates[0].lineno
+        and node.col_offset == candidates[0].col_offset
+        and type(node) is type(candidates[0])
+    ]
+    if len(expected_candidates) != 1:
+        raise ValueError("cannot verify patched assignment semantics")
+    expected_candidates[0].value = ast.Subscript(
+        value=ast.Attribute(value=ast.Name(id="os", ctx=ast.Load()), attr="environ", ctx=ast.Load()),
+        slice=ast.Constant(value=env_var),
+        ctx=ast.Load(),
+    )
+
+    if added_import:
+        expected_index = _module_import_index(original_tree, _physical_lines(original_text))
+        if import_line != expected_index + 1:
+            raise ValueError("patched import is not at the expected module position")
+        statement_index = 0
+        if expected_tree.body:
+            first = expected_tree.body[0]
+            if (
+                isinstance(first, ast.Expr)
+                and isinstance(first.value, ast.Constant)
+                and isinstance(first.value.value, str)
+            ):
+                statement_index = 1
+        while statement_index < len(expected_tree.body):
+            statement = expected_tree.body[statement_index]
+            if not isinstance(statement, ast.ImportFrom) or statement.module != "__future__":
+                break
+            statement_index += 1
+        expected_tree.body.insert(statement_index, ast.Import(names=[ast.alias(name="os", asname=None)]))
+    elif import_line is not None:
+        raise ValueError("unexpected import position in patch preview")
+
+    if ast.dump(expected_tree, include_attributes=False) != ast.dump(patched_tree, include_attributes=False):
+        raise ValueError("patched Python source does not match the approved semantic change")
 
 
 def _binds_os(node: ast.AST) -> bool:
@@ -213,13 +324,14 @@ def plan_python_patch(
     if not path.exists() or not path.is_file():
         raise ValueError(f"Python source path is not a regular file: {path}")
 
+    path_stat = path.lstat()
     raw_text = path.read_bytes()
     try:
         text = raw_text.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise ValueError(f"Python source is not valid UTF-8: {path}") from exc
 
-    lines = text.splitlines(keepends=True)
+    lines = _physical_lines(text)
     line_number = line
     if line_number is None and snippet is not None:
         matches = [index for index, source_line in enumerate(lines, 1) if snippet in source_line]
@@ -274,7 +386,7 @@ def plan_python_patch(
 
     patched_lines = list(lines)
     patched_lines[line_number - 1] = patched_line
-    newline = "\r\n" if "\r\n" in text else "\n"
+    newline = _preferred_newline(text)
     added_import = not has_module_import
     import_line: int | None = None
     if added_import:
@@ -288,6 +400,15 @@ def plan_python_patch(
 
     patched_text = "".join(patched_lines)
     _validate_patched_text(patched_text, str(path))
+    _verify_semantic_patch(
+        text,
+        patched_text,
+        str(path),
+        line_number=line_number,
+        env_var=env_var,
+        added_import=added_import,
+        import_line=import_line,
+    )
 
     diff_lines = [f"--- {path}", f"+++ {path}"]
     if added_import:
@@ -295,6 +416,10 @@ def plan_python_patch(
         diff_lines.extend((f"@@ line {import_line} @@", "+import os"))
     diff_lines.extend((f"@@ line {line_number} @@", "-<redacted assignment>", f"+{preview_line}"))
     diff_preview = _redact_diff("\n".join(diff_lines), secret_value)
+    if stat.S_ISLNK(path_stat.st_mode):
+        diff_preview += "\nWarning: this path is a symbolic link; applying is not allowed."
+    elif path_stat.st_nlink > 1:
+        diff_preview += "\nWarning: this file has multiple hard links; applying is not allowed."
 
     return PatchPreview(
         path=path,
@@ -306,15 +431,45 @@ def plan_python_patch(
         patched_text=patched_text,
         diff_preview=diff_preview,
         source_sha256=hashlib.sha256(raw_text).hexdigest(),
+        st_dev=path_stat.st_dev,
+        st_ino=path_stat.st_ino,
     )
 
 
 def apply_python_patch(preview: PatchPreview) -> None:
     """Atomically write a previously reviewed patch, preserving file mode."""
+    try:
+        current_stat = preview.path.lstat()
+    except OSError as exc:
+        raise ValueError(f"cannot apply patch because source file is unavailable: {preview.path}") from exc
+    if stat.S_ISLNK(current_stat.st_mode):
+        raise ValueError("cannot apply patch to a symbolic link")
+    if current_stat.st_nlink > 1:
+        raise ValueError("cannot apply patch to a file with multiple hard links")
+    if (
+        preview.st_dev is not None
+        and current_stat.st_dev != preview.st_dev
+        or preview.st_ino is not None
+        and current_stat.st_ino != preview.st_ino
+    ):
+        raise ValueError("file identity changed since patch preview was generated")
     current_bytes = preview.path.read_bytes()
     if hashlib.sha256(current_bytes).hexdigest() != preview.source_sha256:
         raise ValueError(f"file changed since patch preview was generated: {preview.path}")
+    try:
+        current_text = current_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"Python source is not valid UTF-8: {preview.path}") from exc
     _validate_patched_text(preview.patched_text, str(preview.path))
+    _verify_semantic_patch(
+        current_text,
+        preview.patched_text,
+        str(preview.path),
+        line_number=preview.line,
+        env_var=preview.env_var,
+        added_import=preview.added_import,
+        import_line=preview.import_line,
+    )
     existing_mode = preview.path.stat().st_mode
     temporary_path: Path | None = None
     try:

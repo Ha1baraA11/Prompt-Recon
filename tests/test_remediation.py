@@ -363,3 +363,96 @@ def test_apply_cleans_temporary_file_when_replace_fails(tmp_path: Path, monkeypa
 
     assert path.read_bytes() == original_bytes
     assert list(tmp_path.iterdir()) == [path]
+
+
+@pytest.mark.parametrize("separator", ["\f", "\u2028", "\u2029", "\v", "\x85"])
+def test_non_physical_separators_in_comment_do_not_shift_assignment_line(
+    tmp_path: Path, separator: str
+):
+    path = tmp_path / "settings.py"
+    comment = f"# intact{separator}comment"
+    source = f'{comment}\ntoken = "fixture"\n'
+    path.write_text(source, encoding="utf-8", newline="")  # promptrecon: allow
+
+    preview = plan_python_patch(path, line=2)
+
+    assert preview.line == 2
+    assert preview.patched_text.endswith('token = os.environ["SECURE_PROMPT_KEY"]\n')
+    assert comment in preview.patched_text
+    apply_python_patch(preview)
+    result = path.read_text(encoding="utf-8")
+    assert comment in result
+    assert 'token = os.environ["SECURE_PROMPT_KEY"]' in result
+    assert 'token = "fixture"' not in result
+
+
+def test_apply_rejects_syntactically_valid_forged_semantic_patch(tmp_path: Path):
+    path = tmp_path / "settings.py"
+    path.write_text('token = "fixture"\n', encoding="utf-8", newline="\n")  # promptrecon: allow
+    original = path.read_bytes()
+    preview = plan_python_patch(path, line=1)
+    forged = replace(
+        preview,
+        patched_text='import os\ntoken = os.environ["OTHER_KEY"]\n',
+    )
+
+    with pytest.raises(ValueError, match="semantic"):
+        apply_python_patch(forged)
+    assert path.read_bytes() == original
+
+
+def test_symlink_can_be_previewed_but_not_applied(tmp_path: Path):
+    target = tmp_path / "target.py"
+    link = tmp_path / "settings.py"
+    target.write_text('token = "fixture"\n', encoding="utf-8", newline="\n")  # promptrecon: allow
+    try:
+        link.symlink_to(target)
+    except OSError as exc:
+        if os.name == "nt":
+            pytest.skip(f"symlink creation is unavailable: {exc}")
+        raise
+    target_before = target.read_bytes()
+    link_before = os.readlink(link)
+
+    preview = plan_python_patch(link, line=1)
+
+    assert "symbolic link" in preview.diff_preview
+    with pytest.raises(ValueError, match="symbolic link"):
+        apply_python_patch(preview)
+    assert target.read_bytes() == target_before
+    assert os.readlink(link) == link_before
+
+
+def test_hardlink_can_be_previewed_but_not_applied(tmp_path: Path):
+    path = tmp_path / "settings.py"
+    other = tmp_path / "alias.py"
+    path.write_text('token = "fixture"\n', encoding="utf-8", newline="\n")  # promptrecon: allow
+    try:
+        os.link(path, other)
+    except OSError as exc:
+        if os.name == "nt":
+            pytest.skip(f"hardlink creation is unavailable: {exc}")
+        raise
+    original = path.read_bytes()
+
+    preview = plan_python_patch(path, line=1)
+
+    assert "multiple hard links" in preview.diff_preview
+    with pytest.raises(ValueError, match="multiple hard links"):
+        apply_python_patch(preview)
+    assert path.read_bytes() == original
+    assert other.read_bytes() == original
+
+
+def test_apply_refuses_changed_file_identity_with_same_bytes(tmp_path: Path):
+    path = tmp_path / "settings.py"
+    replacement = tmp_path / "replacement.py"
+    original = b'token = "fixture"\n'
+    path.write_bytes(original)
+    preview = plan_python_patch(path, line=1)
+    replacement.write_bytes(original)
+    replacement.replace(path)
+
+    with pytest.raises(ValueError, match="identity changed"):
+        apply_python_patch(preview)
+    assert path.read_bytes() == original
