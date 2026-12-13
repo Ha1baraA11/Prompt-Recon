@@ -405,8 +405,13 @@ def test_staged_typechanges_scan_regular_and_skip_links_and_submodules(tmp_path:
     ).stdout.decode().strip()
     _git(root, "update-index", "--add", "--cacheinfo", f"120000,{link_oid},change.py")
     _git(root, "commit", "-qm", "record symlink mode")
-    (root / "change.py").write_text(f"payload: {_secret()}\n", encoding="utf-8", newline="\n")
-    _git(root, "add", "change.py")
+    regular_payload = f"payload: {_secret()}\n".encode()
+    (root / "change.py").write_bytes(regular_payload)
+    regular_oid = _REAL_RUN(
+        ["git", "hash-object", "-w", "--stdin"], cwd=root, input=regular_payload, capture_output=True, check=True,
+        env={**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull},
+    ).stdout.decode().strip()
+    _git(root, "update-index", "--add", "--cacheinfo", f"100644,{regular_oid},change.py")
     raw_entries = _git(root, "diff", "--cached", "--raw", "-z").split(b"\0")
     assert any(entry.endswith(b" T") for entry in raw_entries)
     typechange = git_scanning.scan_staged(root, _options(root), _rules(), _ignore())
@@ -536,6 +541,7 @@ def test_staged_missing_object_is_reported_as_error_and_cli_exits_two(
     _git(root, "add", "staged.py")
     object_id = _git(root, "ls-files", "-s", "--", "staged.py").decode().split()[1]
     object_path = root / ".git" / "objects" / object_id[:2] / object_id[2:]
+    object_path.chmod(0o666)
     object_path.unlink()
 
     result = git_scanning.scan_staged(root, _options(root), _rules(), _ignore())
