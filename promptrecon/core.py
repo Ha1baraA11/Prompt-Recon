@@ -207,6 +207,8 @@ def scan_worktree(options: ScanOptions, rules: Iterable[Rule], ignore_spec: path
     result = ScanResult()
 
     def scan_path(file_path: Path, relative: str, *, explicit: bool = False) -> None:
+        if relative not in result.scanned_paths:
+            result.scanned_paths.append(relative)
         if not explicit and ignore_spec.match_file(relative):
             result.skipped_files += 1
             return

@@ -369,11 +369,63 @@ def test_cli_protects_git_metadata_and_finding_sources_inside_scan_directory(tmp
     assert second_source.read_bytes() == second_before
 
 
+@pytest.mark.parametrize("filename", ["clean.py", "__init__.py", ".env", "notes.txt"])
+def test_cli_refuses_existing_non_report_files_inside_scanned_directory(tmp_path: Path, filename: str):
+    target, _ = _configured_scan_target(tmp_path)
+    source = target / filename
+    source.write_text("ordinary user data\n", encoding="utf-8")
+    before = source.read_bytes()
+
+    result = _cli(str(target), "--format", "jsonl", "--output", str(source))
+
+    assert result.returncode == 2
+    assert "refusing to overwrite protected input/state file" in result.stderr
+    assert source.read_bytes() == before
+
+
+def test_cli_refuses_baseline_suppressed_source_output(tmp_path: Path):
+    target, _ = _configured_scan_target(tmp_path)
+    report = _cli(str(target), "--format", "json", "--output", "-")
+    fingerprint = json.loads(report.stdout)["findings"][0]["fingerprint"]
+    baseline = target / "baseline.json"
+    baseline.write_text(json.dumps({"version": 2, "entries": [fingerprint]}) + "\n", encoding="utf-8")
+    source = target / "sample.py"
+    before = source.read_bytes()
+
+    result = _cli(
+        str(target), "--format", "jsonl", "--baseline", str(baseline), "--output", str(source)
+    )
+
+    assert result.returncode == 2
+    assert "refusing to overwrite protected input/state file" in result.stderr
+    assert source.read_bytes() == before
+
+
+@pytest.mark.parametrize("link_type", ["symlink", "hardlink"])
+def test_cli_refuses_directory_report_alias_of_clean_source(tmp_path: Path, link_type: str):
+    target, _ = _configured_scan_target(tmp_path)
+    source = target / "clean.py"
+    source.write_text("value = 'not a secret'\n", encoding="utf-8")
+    alias = target / "alias.jsonl"
+    try:
+        if link_type == "symlink":
+            alias.symlink_to(source)
+        else:
+            os.link(source, alias)
+    except (NotImplementedError, OSError) as exc:
+        pytest.skip(f"{link_type}s are unavailable: {exc}")
+    before = source.read_bytes()
+
+    result = _cli(str(target), "--format", "jsonl", "--output", str(alias))
+
+    assert result.returncode == 2
+    assert "refusing to overwrite protected input/state file" in result.stderr
+    assert source.read_bytes() == before
+
+
 def test_cli_updates_existing_report_inside_scanned_directory(tmp_path: Path):
     target, raw_value = _configured_scan_target(tmp_path)
     report_path = target / "results.sarif"
-    report_path.write_text("previous report", encoding="utf-8")
-
     first = _cli(str(target), "--format", "sarif", "--output", str(report_path))
     first_payload = json.loads(report_path.read_text(encoding="utf-8"))
     second_source = target / "second.py"
@@ -385,6 +437,19 @@ def test_cli_updates_existing_report_inside_scanned_directory(tmp_path: Path):
     assert first_payload["runs"][0]["results"]
     assert second.returncode == 1
     assert len(second_payload["runs"][0]["results"]) == 2
+
+
+def test_cli_refuses_arbitrary_existing_file_inside_scanned_directory(tmp_path: Path):
+    target, _ = _configured_scan_target(tmp_path)
+    report_path = target / "results.sarif"
+    report_path.write_text("previous report", encoding="utf-8")
+    before = report_path.read_bytes()
+
+    result = _cli(str(target), "--format", "sarif", "--output", str(report_path))
+
+    assert result.returncode == 2
+    assert "refusing to overwrite protected input/state file" in result.stderr
+    assert report_path.read_bytes() == before
 
 
 def test_report_output_directory_is_rejected(tmp_path: Path):

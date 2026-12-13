@@ -49,6 +49,71 @@ def _matches_path(destination: Path, candidate: Path) -> bool:
     return False
 
 
+def _is_within_root(destination: Path, root: Path) -> bool:
+    try:
+        return destination.resolve().is_relative_to(root.resolve())
+    except OSError:
+        return False
+
+
+def is_promptrecon_report(path: Path) -> bool:
+    """Recognize an existing report using its format-specific signature."""
+    try:
+        maximum_size = 64 * 1024 * 1024
+        if not path.is_file() or path.stat().st_size > maximum_size:
+            return False
+        with path.open("rb") as handle:
+            raw = handle.read(maximum_size + 1)
+        if len(raw) > maximum_size:
+            return False
+        text = raw.decode("utf-8")
+    except (OSError, UnicodeDecodeError):
+        return False
+
+    if text.startswith("# Prompt-Recon Scan Report\n") or text.startswith("# Prompt-Recon Scan Report\r\n"):
+        return True
+    first_line = text.splitlines()[0] if text else ""
+    if first_line == ",".join(CSV_FIELDNAMES):
+        return True
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError:
+        payload = None
+    if isinstance(payload, dict):
+        summary = payload.get("summary")
+        if (
+            {"version", "summary", "errors", "findings"}.issubset(payload)
+            and isinstance(summary, dict)
+            and "scanned_files" in summary
+            and isinstance(payload.get("findings"), list)
+        ):
+            return True
+        runs = payload.get("runs")
+        if (
+            payload.get("version") == "2.1.0"
+            and isinstance(runs, list)
+            and runs
+            and isinstance(runs[0], dict)
+            and isinstance(runs[0].get("tool"), dict)
+            and isinstance(runs[0]["tool"].get("driver"), dict)
+            and runs[0]["tool"]["driver"].get("name") == "Prompt-Recon"
+        ):
+            return True
+
+    required = {"rule_id", "rule_name", "file", "path", "redacted", "fingerprint"}
+    nonempty_lines = [line for line in text.splitlines() if line.strip()]
+    if not nonempty_lines:
+        return False
+    try:
+        for line in nonempty_lines:
+            row = json.loads(line)
+            if not isinstance(row, dict) or not required.issubset(row):
+                return False
+    except json.JSONDecodeError:
+        return False
+    return True
+
+
 def format_json(result: ScanResult) -> str:
     """Serialize a scan as a structured JSON report."""
     payload = {
@@ -233,6 +298,8 @@ def render_report(
     rules: Iterable[Rule] | None = None,
     quiet: bool = False,
     protected_paths: Iterable[Path] = (),
+    always_protected_paths: Iterable[Path] = (),
+    protected_roots: Iterable[Path] = (),
 ) -> None:
     """Render a report to the console or a UTF-8 output file."""
     for error in result.errors:
@@ -259,12 +326,33 @@ def render_report(
         sys.stdout.write(report)
     else:
         destination = Path(output)
+        protected_paths = tuple(protected_paths)
+        always_protected_paths = tuple(always_protected_paths)
+        protected_roots = tuple(protected_roots)
         if destination.exists() and destination.is_dir():
             raise ValueError(f"report output path is a directory: {destination}")
-        if ".git" in destination.resolve().parts:
+        if ".git" in destination.resolve().parts or ".git" in destination.parts:
             raise ValueError(f"refusing to write report inside a .git directory: {destination}")
-        if any(_matches_path(destination, candidate) for candidate in protected_paths):
+        if any(_matches_path(destination, candidate) for candidate in always_protected_paths):
             raise ValueError(f"refusing to overwrite protected input/state file: {destination}")
+
+        matches_protected_path = any(_matches_path(destination, candidate) for candidate in protected_paths)
+        within_protected_root = destination.exists() and any(
+            _is_within_root(destination, root) for root in protected_roots
+        )
+        if matches_protected_path or within_protected_root:
+            # A report reached through an alias is still an input file. Only
+            # the report's own pathname can be safely atomically replaced.
+            alias_of_protected_path = any(
+                _matches_path(destination, candidate)
+                and (
+                    destination.is_symlink()
+                    or (destination.parent.resolve() / destination.name) != candidate.resolve()
+                )
+                for candidate in protected_paths
+            )
+            if alias_of_protected_path or not is_promptrecon_report(destination):
+                raise ValueError(f"refusing to overwrite protected input/state file: {destination}")
 
         destination.parent.mkdir(parents=True, exist_ok=True)
         existing_mode = destination.stat().st_mode if destination.exists() else None

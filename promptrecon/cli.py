@@ -70,22 +70,24 @@ def _scan(args: argparse.Namespace, *, use_baseline: bool = True) -> ScanResult:
 
 def cmd_scan(args: argparse.Namespace) -> int:
     result, rules = _scan_with_rules(args)
-    target = Path(args.directory or args.path or ".")
     context: ScanContext = args._scan_context
     config_path = context.config_path
-    protected_paths: list[Path] = []
-    if target.is_file():
-        protected_paths.append(target)
+    always_protected_paths: list[Path] = []
+    if context.target.is_file():
+        always_protected_paths.append(context.target)
     if args.config or config_path.exists():
-        protected_paths.append(config_path)
+        always_protected_paths.append(config_path)
     if args.baseline:
-        protected_paths.append(Path(args.baseline))
+        always_protected_paths.append(Path(args.baseline))
     default_baseline_path = context.project_root / ".promptrecon.baseline.json"
     if default_baseline_path.exists():
-        protected_paths.append(default_baseline_path)
+        always_protected_paths.append(default_baseline_path)
 
-    finding_root = context.project_root
-    protected_paths.extend(finding_root / finding.path for finding in result.findings)
+    protected_paths = [context.project_root / path for path in result.scanned_paths]
+    protected_paths.extend(context.project_root / finding.path for finding in result.findings)
+    protected_roots = tuple(
+        path for path in {context.target, context.project_root} if path.is_dir()
+    )
 
     if args.min_severity:
         min_severity = Severity(args.min_severity)
@@ -107,6 +109,8 @@ def cmd_scan(args: argparse.Namespace) -> int:
         rules=rules,
         quiet=args.quiet,
         protected_paths=protected_paths,
+        always_protected_paths=always_protected_paths,
+        protected_roots=protected_roots,
     )
     if result.errors:
         return 2

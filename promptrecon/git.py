@@ -322,6 +322,8 @@ def scan_staged(
 
     def scan_staged_blob(index: int, _object_id: str, object_type: str, _size: int, raw: bytes) -> None:
         path = eligible_paths[index]
+        if path not in result.scanned_paths:
+            result.scanned_paths.append(path)
         if object_type != "blob" or not is_scannable_bytes(raw, options.max_file_size):
             result.skipped_files += 1
             return
@@ -404,6 +406,9 @@ def scan_history(
             result.skipped_files += len(paths)
             return
         result.scanned_files += 1
+        for path in paths:
+            if path not in result.scanned_paths:
+                result.scanned_paths.append(path)
         matches = match_content(raw, rules)
         if not matches:
             return
@@ -412,6 +417,9 @@ def scan_history(
         for path in path_commits:
             if path not in all_paths and not ignore_spec.match_file(path):
                 all_paths.append(path)
+        for path in all_paths:
+            if path not in result.scanned_paths:
+                result.scanned_paths.append(path)
         for path in all_paths:
             commit = path_commits.get(path, first_commit)
             for match in matches:
