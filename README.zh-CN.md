@@ -31,6 +31,7 @@ Prompt-Recon 是面向源代码与 AI 辅助开发工作流的离线优先凭据
 ## 功能
 
 - 扫描工作树、单个文件、暂存内容和本地可达的 Git 历史，无需 checkout 旧版本。
+- 使用统一的项目上下文，使工作树、子目录、单文件、暂存区和历史扫描具有一致的项目相对路径与稳定指纹。
 - 内置 34 条离线规则。运行 `promptrecon rules list` 查看规则 ID 和描述。
 - 支持 `.gitignore`、`.promptignore`、TOML 配置、声明式自定义规则、行内 allow 标记和仅含指纹的 baseline。
 - 输出控制台、JSON、JSONL、CSV、Markdown 和 SARIF 2.1.0 报告，并对命中值脱敏。
@@ -84,7 +85,7 @@ promptrecon --version
 
 ## 报告输出
 
-文件报告以原子方式写入。Prompt-Recon 拒绝覆盖扫描输入、配置或 baseline 文件，以及 `.git/` 内的路径。
+文件报告以原子方式写入。Prompt-Recon 拒绝覆盖扫描输入、配置或 baseline 文件，以及 `.git/` 内的路径；也会保护扫描项目中已有的其他文件，避免被 `--output` 覆盖。已有的 Prompt-Recon 报告可以幂等更新；不属于受保护输入的新报告路径可以正常创建。
 
 ### 退出码
 
@@ -112,7 +113,7 @@ promptrecon baseline diff .
 - `prune` 移除过期条目，同时让新发现的命中继续保持未纳入 baseline。
 - `diff` 报告有效、过期和新增指纹的差异，不会修改 baseline。
 
-`prune` 需要完整目录扫描；暂存区、历史或单文件扫描时会拒绝执行。部分范围的 `update` 会保留扫描范围之外的条目。
+Baseline v2 会记录扫描范围，并兼容读取没有范围元数据的 v1 文件。`prune` 需要完整工作树扫描；子目录、暂存区、历史或单文件等部分范围扫描都会被拒绝。部分范围的 `update` 会保留范围外条目；`audit` 会将其标记为 `out_of_scope`，而不会误报为新增命中。
 
 默认文件是 `.promptrecon.baseline.json`；可用 `--baseline path/to/baseline.json` 指定其他路径。Baseline 命令也可以通过 `--staged` 或 `--history --ref main` 扫描暂存内容或 Git 历史。
 
@@ -162,11 +163,11 @@ promptrecon patch settings.py --line 12 --env-var SERVICE_TOKEN
 promptrecon patch settings.py --line 12 --env-var SERVICE_TOKEN --apply
 ```
 
-写入前，`--apply` 会通过 `ast.parse` 和 `compile` 校验结果，并检查导入的作用域与顺序。预览会隐藏行尾注释，实际写入会保留注释。程序会比较文件与预览时记录的 SHA-256；如果文件已变更则中止。需要时，修复器会在 shebang、编码声明、模块文档字符串和 `__future__` 导入之后安全插入模块级 `import os`。它以原子方式写入，同时保留文件权限和原有换行符。替换内容不会复制原始值。
+写入前，`--apply` 会通过 `ast.parse` 和 `compile` 校验结果，并检查导入的作用域与顺序；遇到不安全的 `global os` 重新绑定时会拒绝修复。预览会隐藏行尾注释，实际写入会保留注释。程序会比较文件与预览时记录的 SHA-256；如果文件已变更则中止。需要时，修复器会在 shebang、编码声明、模块文档字符串和 `__future__` 导入之后安全插入模块级 `import os`。它以原子方式写入，同时保留文件权限和原有换行符。替换内容不会复制原始值。
 
 ## Git Hooks
 
-`promptrecon hook install` 和 `uninstall` 会遵循 Git 配置的 `core.hooksPath`，也支持链接工作树中的 hooks 路径。
+`promptrecon hook install` 和 `uninstall` 会遵循 Git 配置的 `core.hooksPath`，也支持链接工作树中的 hooks 路径。共享 hook 会在运行时根据当前工作树解析扫描上下文。历史扫描也会跟踪移动到忽略路径的文件（例如 `old.py` 移至忽略的路径），避免因此漏掉此前可达的命中。
 
 ## GitHub Actions 与 SARIF
 

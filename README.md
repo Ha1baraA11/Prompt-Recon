@@ -31,6 +31,7 @@ Prompt-Recon is an offline-first secret scanner for source code and AI-assisted 
 ## Features
 
 - Scans worktrees, individual files, staged content, and reachable local Git history without checking out old revisions.
+- Uses one project context for stable project-relative paths and fingerprints across worktree, subdirectory, single-file, staged, and history scans.
 - Includes 34 offline built-in rules. Run `promptrecon rules list` for their IDs and descriptions.
 - Supports `.gitignore`, `.promptignore`, TOML configuration, custom data-only rules, inline allow markers, and fingerprint-only baselines.
 - Writes console, JSON, JSONL, CSV, Markdown, and SARIF 2.1.0 reports with redacted match values.
@@ -84,7 +85,7 @@ The supported `--format` values are `console`, `json`, `jsonl`, `csv`, `markdown
 
 ## Report Output
 
-File reports are written atomically. Prompt-Recon refuses to overwrite scan inputs, configuration or baseline files, and paths inside `.git/`.
+File reports are written atomically. Prompt-Recon refuses to overwrite scan inputs, configuration or baseline files, and paths inside `.git/`. It also protects existing files inside the scanned project from `--output`; an existing Prompt-Recon report can be updated idempotently. New report paths outside protected inputs are allowed.
 
 ### Exit codes
 
@@ -112,7 +113,7 @@ promptrecon baseline diff .
 - `prune` removes stale entries while leaving newly discovered findings unbaselined.
 - `diff` reports the active, stale, and new fingerprint delta without modifying the baseline.
 
-`prune` requires a full directory scan and is refused for staged, history, or single-file scans. Partial-scope `update` preserves entries outside the scanned scope.
+Baseline v2 records the scan scope and remains compatible with v1 baselines, which are loaded without scope metadata. `prune` requires a full worktree scan and is refused for subdirectory, staged, history, or single-file scopes. Partial-scope `update` preserves entries outside the scanned scope, and `audit` identifies them as `out_of_scope` rather than reporting them as new findings.
 
 The default path is `.promptrecon.baseline.json`; select another with `--baseline path/to/baseline.json`. Baseline commands can also scan staged content or Git history using `--staged` or `--history --ref main`.
 
@@ -162,11 +163,11 @@ promptrecon patch settings.py --line 12 --env-var SERVICE_TOKEN
 promptrecon patch settings.py --line 12 --env-var SERVICE_TOKEN --apply
 ```
 
-Before writing, `--apply` validates the result with `ast.parse` and `compile`, including safe import scope and ordering. Previews redact trailing comments while the applied file preserves them. Apply checks the file's SHA-256 against the preview and aborts if it changed. When needed, the patcher inserts a module-level `import os` after a shebang, encoding declaration, module docstring, and any `__future__` imports. It writes atomically while preserving file permissions and existing line endings. The patcher does not copy the original value into the replacement.
+Before writing, `--apply` validates the result with `ast.parse` and `compile`, including safe import scope and ordering. It rejects unsafe `global os` rebinding. Previews redact trailing comments while the applied file preserves them. Apply checks the file's SHA-256 against the preview and aborts if it changed. When needed, the patcher inserts a module-level `import os` after a shebang, encoding declaration, module docstring, and any `__future__` imports. It writes atomically while preserving file permissions and existing line endings. The patcher does not copy the original value into the replacement.
 
 ## Git Hooks
 
-`promptrecon hook install` and `uninstall` resolve Git's configured `core.hooksPath`, including hooks stored for linked worktrees.
+`promptrecon hook install` and `uninstall` resolve Git's configured `core.hooksPath`, including hooks stored for linked worktrees. A shared hook resolves its scan context from the active worktree at run time. History scanning also follows path moves such as `old.py` to an ignored path, so a previously reachable finding is not lost when its destination is ignored.
 
 ## GitHub Actions and SARIF
 
