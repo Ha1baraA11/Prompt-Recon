@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import subprocess
 import time
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +16,13 @@ from promptrecon.models import Rule, ScanOptions, Severity
 
 _REAL_RUN = subprocess.run
 _REAL_POPEN = subprocess.Popen
+
+
+def _git_subcommand(cmd: Sequence[str]) -> str:
+    index = 1 if cmd and cmd[0] == "git" else 0
+    while index < len(cmd) and cmd[index] == "-c":
+        index += 2
+    return " ".join(cmd[index:])
 
 
 def _git(repo: Path, *args: str) -> bytes:
@@ -90,7 +98,7 @@ def _spy_git(monkeypatch: pytest.MonkeyPatch) -> tuple[list[list[str]], list[lis
 
     def spy_popen(args: Any, *call_args: Any, **kwargs: Any) -> Any:
         command = [str(part) for part in args]
-        if command[:3] == ["git", "cat-file", "--batch"]:
+        if _git_subcommand(command) == "cat-file --batch":
             popen_calls.append(command)
         return _REAL_POPEN(args, *call_args, **kwargs)
 
@@ -112,12 +120,12 @@ def test_history_batches_objects_and_resolves_commit_only_for_hit(tmp_path: Path
 
     assert len(result.findings) == 1
     assert result.findings[0].commit == commit
-    assert sum(call[1] == "log" for call in run_calls) == 1
-    cat_file_runs = [call for call in run_calls if len(call) > 1 and call[1] == "cat-file"]
+    assert sum(_git_subcommand(call).startswith("log ") for call in run_calls) == 1
+    cat_file_runs = [call for call in run_calls if _git_subcommand(call).startswith("cat-file ")]
     assert len(cat_file_runs) == 1
-    assert cat_file_runs[0][2].startswith("--batch-check=")
+    assert _git_subcommand(cat_file_runs[0]).startswith("cat-file --batch-check=")
     assert len(popen_calls) == 1
-    assert popen_calls[0][1:] == ["cat-file", "--batch"]
+    assert _git_subcommand(popen_calls[0]) == "cat-file --batch"
 
 
 def test_clean_history_never_calls_git_log(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -130,7 +138,7 @@ def test_clean_history_never_calls_git_log(tmp_path: Path, monkeypatch: pytest.M
     result = git_scanning.scan_history(root, _options(root), _rules(), _ignore())
 
     assert not result.findings
-    assert sum(call[1] == "log" for call in run_calls) == 0
+    assert sum(_git_subcommand(call).startswith("log ") for call in run_calls) == 0
 
 
 def test_history_reports_all_paths_for_shared_blob(tmp_path: Path):
@@ -167,7 +175,11 @@ def test_history_ref_isolation_and_introducing_commit(tmp_path: Path, monkeypatc
     assert not main_result.findings
     assert len(feature_result.findings) == 1
     assert feature_result.findings[0].commit == feature_commit
-    assert all("--all" not in call for call in run_calls if len(call) > 1 and call[1] == "log")
+    assert all(
+        "--all" not in _git_subcommand(call)
+        for call in run_calls
+        if _git_subcommand(call).startswith("log ")
+    )
 
 
 def test_oversized_history_blob_is_not_sent_to_batch_reader(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -251,6 +263,23 @@ def test_staged_uses_index_content_and_skips_oversized_blobs(tmp_path: Path, mon
     assert "ignored.py" not in "\n".join(submitted_specs)
 
 
+def test_staged_disables_git_configuration_and_external_diff(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    root = _repo(tmp_path)
+    (root / "staged.py").write_text("payload: clean\n")
+    _git(root, "add", "staged.py")
+    run_calls, _popen_calls = _spy_git(monkeypatch)
+
+    git_scanning.scan_staged(root, _options(root), _rules(), _ignore())
+
+    diff_calls = [call for call in run_calls if _git_subcommand(call).startswith("diff ")]
+    assert len(diff_calls) == 1
+    assert diff_calls[0][:3] == ["git", "-c", "core.fsmonitor=false"]
+    diff_command = _git_subcommand(diff_calls[0])
+    assert diff_command.startswith("diff --cached ")
+    assert "--no-ext-diff" in diff_command
+    assert "--no-textconv" in diff_command
+
+
 def test_history_many_files_across_commits_remains_fast(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     root = _repo(tmp_path)
     for batch in range(4):
@@ -267,5 +296,5 @@ def test_history_many_files_across_commits_remains_fast(tmp_path: Path, monkeypa
     assert not result.findings
     assert result.scanned_files == 48
     assert elapsed < 10
-    assert sum(call[1] == "log" for call in run_calls) == 0
+    assert sum(_git_subcommand(call).startswith("log ") for call in run_calls) == 0
     assert len(popen_calls) == 1

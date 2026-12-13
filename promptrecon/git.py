@@ -20,14 +20,14 @@ class GitError(RuntimeError):
 
 
 def _git(root: Path, *args: str) -> bytes:
-    result = subprocess.run(["git", *args], cwd=root, capture_output=True)
+    result = subprocess.run(["git", "-c", "core.fsmonitor=false", *args], cwd=root, capture_output=True)
     if result.returncode:
         raise GitError(result.stderr.decode("utf-8", errors="replace").strip() or "git command failed")
     return result.stdout
 
 
 def _git_with_input(root: Path, input_data: bytes, *args: str) -> bytes:
-    result = subprocess.run(["git", *args], cwd=root, input=input_data, capture_output=True)
+    result = subprocess.run(["git", "-c", "core.fsmonitor=false", *args], cwd=root, input=input_data, capture_output=True)
     if result.returncode:
         raise GitError(result.stderr.decode("utf-8", errors="replace").strip() or "git command failed")
     return result.stdout
@@ -53,7 +53,7 @@ def _stream_cat_file(
 ) -> None:
     """Read a batch of objects without buffering the batch or deadlocking pipes."""
     proc = subprocess.Popen(
-        ["git", "cat-file", "--batch"],
+        ["git", "-c", "core.fsmonitor=false", "cat-file", "--batch"],
         cwd=root,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
@@ -221,7 +221,16 @@ def scan_staged(
     root = repo_root(root)
     result = ScanResult()
     paths: list[str] = []
-    for encoded_path in _git(root, "diff", "--cached", "--name-only", "--diff-filter=ACMR", "-z").split(b"\0"):
+    for encoded_path in _git(
+        root,
+        "diff",
+        "--cached",
+        "--name-only",
+        "--diff-filter=ACMR",
+        "-z",
+        "--no-ext-diff",
+        "--no-textconv",
+    ).split(b"\0"):
         if not encoded_path:
             continue
         path = encoded_path.decode("utf-8", errors="surrogateescape")
