@@ -28,6 +28,8 @@ _PLACEHOLDER_MASK = re.compile(r"(?:\*{4,}|x{4,})\Z", re.IGNORECASE)
 _PLACEHOLDER_TEMPLATE = re.compile(r"(?:\$\{[^}]*\}|\{\{.*\}\}|<[^>]*>)\Z", re.DOTALL)
 _REFERENCE_VALUE = re.compile(r"(?:[a-z][a-z0-9+.-]*://|/|\.{1,2}[\\/]|~[\\/]|[A-Za-z]:[\\/])", re.IGNORECASE)
 _FILE_PATH = re.compile(r"(?:^|[\\/])[^\\/]+\.(?:cfg|conf|crt|cer|db|env|ini|js|json|key|log|pem|p12|pfx|py|sh|sqlite|toml|ts|txt|xml|yaml|yml)\Z", re.IGNORECASE)
+_ALLOW_LINE_RE = re.compile(r"(?<![A-Za-z0-9_-])promptrecon:\s*allow(?![A-Za-z0-9_-])", re.IGNORECASE)
+_ALLOW_NEXT_LINE_RE = re.compile(r"(?<![A-Za-z0-9_-])promptrecon:\s*allow-next-line(?![A-Za-z0-9_-])", re.IGNORECASE)
 
 
 @functools.lru_cache(maxsize=256)
@@ -95,7 +97,7 @@ def _entropy(value: str) -> float:
 def _has_allowlist(lines: list[str], line: int) -> bool:
     current = lines[line - 1] if line <= len(lines) else ""
     previous = lines[line - 2] if line > 1 else ""
-    return "promptrecon: allow" in current.lower() or "promptrecon: allow-next-line" in previous.lower()
+    return _ALLOW_LINE_RE.search(current) is not None or _ALLOW_NEXT_LINE_RE.search(previous) is not None
 
 
 def match_content(content: str | bytes, rules: Iterable[Rule]) -> list[ContentMatch]:

@@ -60,6 +60,39 @@ def test_allow_comments_stay_aligned_after_normalization(newline: str, trailing_
     ]
 
 
+def test_allow_and_allow_next_line_have_distinct_line_scopes():
+    token_a = "FirstValue_" + "A1B2C3D4"
+    token_b = "SecondValue_" + "E5F6G7H8"
+    current_line = f"SERVICE_API_KEY={token_a}  # promptrecon: allow"
+    next_line = f"SERVICE_API_KEY={token_b}"
+    matches = match_content("\n".join((current_line, next_line)), builtin_rules())
+    assert [(match.rule.id, match.line) for match in matches] == [("env_secret", 2)]
+
+    next_line_marker = "\n".join((
+        f"SERVICE_API_KEY={token_a}  # promptrecon: allow-next-line",
+        f"SERVICE_API_KEY={token_b}",
+    ))
+    matches = match_content(next_line_marker, builtin_rules())
+    assert [(match.rule.id, match.line) for match in matches] == [("env_secret", 1)]
+
+
+@pytest.mark.parametrize("marker", [
+    "promptrecon: allowlist",
+    "promptrecon: allowed",
+    "promptrecon: allow_all",
+    "mypromptrecon: allow",
+])
+def test_allowlist_prefix_similar_text_does_not_suppress_lines(marker: str):
+    token_a = "FirstValue_" + "A1B2C3D4"
+    token_b = "SecondValue_" + "E5F6G7H8"
+    content = "\n".join((
+        f"SERVICE_API_KEY={token_a}  # {marker}",
+        f"SERVICE_API_KEY={token_b}",
+    ))
+    matches = match_content(content, builtin_rules())
+    assert [(match.rule.id, match.line) for match in matches] == [("env_secret", 1), ("env_secret", 2)]
+
+
 @pytest.mark.parametrize("separator", ["\f", "\u2028", "\u2029", "\v"])
 def test_unicode_separators_do_not_change_allowlist_line_mapping(separator: str):
     token = "UnicodeValue_A1B2C3D4"  # promptrecon: allow

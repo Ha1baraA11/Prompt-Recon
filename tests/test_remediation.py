@@ -159,6 +159,31 @@ def test_shadowed_os_is_rejected_without_changing_file(tmp_path: Path, source: s
     assert path.read_bytes() == original
 
 
+@pytest.mark.parametrize("source", [
+    'import os, sys as os\ntoken = "fixture"\n',
+    'import sys as os, os\ntoken = "fixture"\n',
+    'match value:\n    case [*os]:\n        pass\ntoken = "fixture"\n',
+    'match value:\n    case {**os}:\n        pass\ntoken = "fixture"\n',
+    'match value:\n    case os:\n        pass\ntoken = "fixture"\n',
+    'def load():\n    match value:\n        case [*os]:\n            pass\n    token = "fixture"\n',
+    'def load():\n    match value:\n        case {**os}:\n            pass\n    token = "fixture"\n',
+    'def load():\n    match value:\n        case os:\n            pass\n    token = "fixture"\n',
+    'class Settings:\n    match value:\n        case [*os]:\n            pass\n    token = "fixture"\n',
+    'class Settings:\n    match value:\n        case {**os}:\n            pass\n    token = "fixture"\n',
+    'class Settings:\n    match value:\n        case os:\n            pass\n    token = "fixture"\n',
+])
+def test_match_patterns_and_multi_alias_imports_shadowing_os_are_rejected(tmp_path: Path, source: str):
+    path = tmp_path / "settings.py"
+    path.write_text(source, encoding="utf-8", newline="\n")
+    original = path.read_bytes()
+    target_line = source.splitlines().index(next(line for line in source.splitlines() if "token =" in line)) + 1
+
+    with pytest.raises(ValueError, match="os"):
+        plan_python_patch(path, line=target_line)
+
+    assert path.read_bytes() == original
+
+
 def test_global_os_is_rejected(tmp_path: Path):
     path = tmp_path / "settings.py"
     source = 'def read():\n    global os\n    token = "fixture"\n'
@@ -204,6 +229,39 @@ def test_apply_preserves_crlf_and_executable_permissions(tmp_path: Path):
     if os.name != "nt":
         assert expected_mode == 0o755
     assert all(line.endswith(b"\r\n") for line in path.read_bytes().splitlines(keepends=True))
+
+
+@pytest.mark.parametrize("newline", [b"\n", b"\r\n"])
+@pytest.mark.parametrize("has_import", [False, True])
+def test_apply_preserves_utf8_bom_newlines_permissions_and_runtime(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, newline: bytes, has_import: bool,
+):
+    path = tmp_path / "settings.py"
+    source_lines = ([b"import os"] if has_import else []) + [b'token = "fixture"']
+    original = b"\xef\xbb\xbf" + newline.join(source_lines) + newline
+    path.write_bytes(original)
+    path.chmod(0o750)
+    expected_mode = stat.S_IMODE(path.stat().st_mode)
+
+    preview = plan_python_patch(path, line=len(source_lines))
+
+    assert preview.has_bom
+    assert preview.added_import is (not has_import)
+    apply_python_patch(preview)
+    patched_bytes = path.read_bytes()
+    assert patched_bytes.startswith(b"\xef\xbb\xbf")
+    if newline == b"\n":
+        assert b"\r\n" not in patched_bytes
+    else:
+        assert b"\r\n" in patched_bytes
+    assert all(part.endswith(newline) for part in patched_bytes[3:].splitlines(keepends=True))
+    assert stat.S_IMODE(path.stat().st_mode) == expected_mode
+    if os.name != "nt":
+        assert expected_mode == 0o750
+    monkeypatch.setenv("SECURE_PROMPT_KEY", "from-environment")
+    namespace: dict[str, object] = {}
+    exec(compile(patched_bytes, str(path), "exec"), namespace)
+    assert namespace["token"] == "from-environment"
 
 
 def test_type_annotated_assignment_is_patched(tmp_path: Path):

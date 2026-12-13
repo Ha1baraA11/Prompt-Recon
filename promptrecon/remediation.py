@@ -28,6 +28,7 @@ class PatchPreview:
     source_sha256: str
     st_dev: int | None = None
     st_ino: int | None = None
+    has_bom: bool = False
 
 
 _ENV_VAR_RE = re.compile(r"^[A-Z_][A-Z0-9_]*$")
@@ -163,6 +164,10 @@ def _binds_os(node: ast.AST) -> bool:
         return node.name == "os"
     if isinstance(node, ast.MatchAs):
         return node.name == "os"
+    if isinstance(node, ast.MatchStar):
+        return node.name == "os"
+    if isinstance(node, ast.MatchMapping):
+        return node.rest == "os"
     if isinstance(node, ast.Import):
         return any(
             (alias.asname == "os")
@@ -195,12 +200,16 @@ def _module_binds_os(tree: ast.Module, *, before_line: int | None) -> bool:
             return _binds_os(node)
         if isinstance(node, ast.Lambda):
             return False
-        if before_line is not None and (getattr(node, "lineno", before_line + 1) > before_line):
+        node_lineno = getattr(node, "lineno", None)
+        if before_line is not None and node_lineno is not None and node_lineno > before_line:
             return False
         # A conditional import is not a guaranteed import, but it still only
         # binds the imported module name and is not an unsafe reassignment.
-        if isinstance(node, ast.Import) and any(alias.asname is None and alias.name == "os" for alias in node.names):
-            return False
+        if isinstance(node, ast.Import):
+            imports_os = any(alias.name == "os" and alias.asname in (None, "os") for alias in node.names)
+            rebinds_os = any(alias.asname == "os" and alias.name != "os" for alias in node.names)
+            if imports_os and not rebinds_os:
+                return False
         if _binds_os(node):
             return True
         return any(visit(child) for child in ast.iter_child_nodes(node))
@@ -213,6 +222,7 @@ def _module_os_import_before(tree: ast.Module, line_number: int) -> bool:
         isinstance(node, ast.Import)
         and (node.end_lineno or node.lineno) < line_number
         and any(alias.name == "os" and alias.asname in (None, "os") for alias in node.names)
+        and not any(alias.asname == "os" and alias.name != "os" for alias in node.names)
         for node in tree.body
     )
 
@@ -322,8 +332,10 @@ def plan_python_patch(
 
     path_stat = path.lstat()
     raw_text = path.read_bytes()
+    has_bom = raw_text.startswith(b"\xef\xbb\xbf")
+    source_bytes = raw_text[3:] if has_bom else raw_text
     try:
-        text = raw_text.decode("utf-8")
+        text = source_bytes.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise ValueError(f"Python source is not valid UTF-8: {path}") from exc
 
@@ -427,6 +439,7 @@ def plan_python_patch(
         patched_text=patched_text,
         diff_preview=diff_preview,
         source_sha256=hashlib.sha256(raw_text).hexdigest(),
+        has_bom=has_bom,
         st_dev=path_stat.st_dev,
         st_ino=path_stat.st_ino,
     )
@@ -452,8 +465,11 @@ def apply_python_patch(preview: PatchPreview) -> None:
     current_bytes = preview.path.read_bytes()
     if hashlib.sha256(current_bytes).hexdigest() != preview.source_sha256:
         raise ValueError(f"file changed since patch preview was generated: {preview.path}")
+    if preview.has_bom and not current_bytes.startswith(b"\xef\xbb\xbf"):
+        raise ValueError(f"file changed since patch preview was generated: {preview.path}")
     try:
-        current_text = current_bytes.decode("utf-8")
+        current_source_bytes = current_bytes[3:] if preview.has_bom else current_bytes
+        current_text = current_source_bytes.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise ValueError(f"Python source is not valid UTF-8: {preview.path}") from exc
     _validate_patched_text(preview.patched_text, str(preview.path))
@@ -471,6 +487,8 @@ def apply_python_patch(preview: PatchPreview) -> None:
     try:
         with tempfile.NamedTemporaryFile("wb", dir=preview.path.parent, delete=False) as handle:
             temporary_path = Path(handle.name)
+            if preview.has_bom:
+                handle.write(b"\xef\xbb\xbf")
             handle.write(preview.patched_text.encode("utf-8"))
         os.chmod(temporary_path, existing_mode)
         os.replace(temporary_path, preview.path)
