@@ -88,6 +88,12 @@ def test_scan_rejects_missing_explicit_baseline(tmp_path: Path):
     assert f"baseline does not exist: {missing}" in result.stderr
 
 
+def test_baseline_staged_and_history_are_mutually_exclusive(tmp_path: Path):
+    result = _run("baseline", "audit", str(tmp_path), "--staged", "--history", cwd=tmp_path)
+    assert result.returncode == 2
+    assert "not allowed with argument" in result.stderr
+
+
 def test_staged_scan_uses_index_config_and_ignore_files(tmp_path: Path):
     repository = tmp_path / "index config repo"
     _init_git_repo(repository)

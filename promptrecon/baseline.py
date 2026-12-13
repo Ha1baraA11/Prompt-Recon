@@ -62,6 +62,7 @@ class Baseline:
     scope: BaselineScope | None = None
     version: int = BASELINE_VERSION
     config_fingerprint: str | None = None
+    unverified_entries: frozenset[str] = frozenset()
 
     def contains(self, finding: Finding) -> bool:
         return finding.fingerprint in self.entries
@@ -92,11 +93,25 @@ def load_baseline(path: Path | None, *, require_exists: bool = False) -> Baselin
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         raise ValueError(f"invalid baseline {path}: {exc}") from exc
-    if not isinstance(payload, dict) or payload.get("version") not in (1, BASELINE_VERSION) or not isinstance(payload.get("entries"), list):
+    version = payload.get("version") if isinstance(payload, dict) else None
+    if (
+        not isinstance(payload, dict)
+        or isinstance(version, bool)
+        or not isinstance(version, int)
+        or version not in (1, BASELINE_VERSION)
+        or not isinstance(payload.get("entries"), list)
+    ):
         raise ValueError(f"unsupported baseline format: {path}")
     entries = payload["entries"]
-    if not all(isinstance(entry, str) and len(entry) == 64 for entry in entries):
+    if not all(isinstance(entry, str) and re.fullmatch(r"[0-9a-f]{64}", entry) for entry in entries):
         raise ValueError(f"invalid baseline fingerprints: {path}")
+    unverified_entries = payload.get("unverified_entries", []) if version == BASELINE_VERSION else []
+    if (
+        not isinstance(unverified_entries, list)
+        or not all(isinstance(entry, str) and re.fullmatch(r"[0-9a-f]{64}", entry) for entry in unverified_entries)
+        or not set(unverified_entries) <= set(entries)
+    ):
+        raise ValueError(f"invalid baseline unverified fingerprints: {path}")
     scope = None
     if payload["version"] == BASELINE_VERSION and "scope" in payload and payload["scope"] is not None:
         try:
@@ -108,22 +123,34 @@ def load_baseline(path: Path | None, *, require_exists: bool = False) -> Baselin
         not isinstance(config_fingerprint, str) or re.fullmatch(r"[0-9a-f]{64}", config_fingerprint) is None
     ):
         raise ValueError(f"invalid baseline config fingerprint: {path}")
-    return Baseline(frozenset(entries), scope=scope, version=payload["version"], config_fingerprint=config_fingerprint)
+    return Baseline(
+        frozenset(entries), scope=scope, version=version,
+        config_fingerprint=config_fingerprint, unverified_entries=frozenset(unverified_entries),
+    )
 
 
 def write_baseline_entries(
     path: Path, entries: Iterable[str], *, force: bool = False, scope: BaselineScope | None = None,
     config_fingerprint: str | None = None,
+    unverified_entries: Iterable[str] = (),
 ) -> None:
     if path.exists() and not force:
         raise FileExistsError(f"baseline already exists: {path}; use --force to replace it")
     path.parent.mkdir(parents=True, exist_ok=True)
     existing_mode = path.stat().st_mode if path.exists() else None
+    entries_set = set(entries)
+    unverified_set = set(unverified_entries)
+    if not all(isinstance(entry, str) and re.fullmatch(r"[0-9a-f]{64}", entry) for entry in entries_set):
+        raise ValueError("invalid baseline fingerprints")
+    if not all(isinstance(entry, str) and re.fullmatch(r"[0-9a-f]{64}", entry) for entry in unverified_set) or not unverified_set <= entries_set:
+        raise ValueError("invalid baseline unverified fingerprints")
     payload = {
         "version": BASELINE_VERSION,
         "generated_at": datetime.now(timezone.utc).isoformat(),
-        "entries": sorted(set(entries)),
+        "entries": sorted(entries_set),
     }
+    if unverified_set:
+        payload["unverified_entries"] = sorted(unverified_set)
     if scope is not None:
         payload["scope"] = scope.to_dict()
     if config_fingerprint is not None:
@@ -151,5 +178,9 @@ def write_baseline_entries(
 def write_baseline(
     path: Path, findings: Iterable[Finding], *, force: bool = False, scope: BaselineScope | None = None,
     config_fingerprint: str | None = None,
+    unverified_entries: Iterable[str] = (),
 ) -> None:
-    write_baseline_entries(path, (finding.fingerprint for finding in findings), force=force, scope=scope, config_fingerprint=config_fingerprint)
+    write_baseline_entries(
+        path, (finding.fingerprint for finding in findings), force=force, scope=scope,
+        config_fingerprint=config_fingerprint, unverified_entries=unverified_entries,
+    )

@@ -252,6 +252,8 @@ def scan_worktree(options: ScanOptions, rules: Iterable[Rule], ignore_spec: path
             return
         if not is_scannable_bytes(raw, options.max_file_size):
             result.skipped_files += 1
+            if len(raw) > options.max_file_size and b"\0" not in raw[:4096]:
+                result.unverified_files += 1
             return
         result.scanned_files += 1
         for finding in scan_content(raw, rules, relative, source=options.source):

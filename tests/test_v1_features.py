@@ -68,6 +68,277 @@ def test_v1_baseline_loads_and_writes_as_v2_with_relative_scope(tmp_path: Path):
     assert load_baseline(path).scope == BaselineScope("worktree", "sub")
 
 
+@pytest.mark.parametrize("bad_fingerprint", ["g" * 64, "A" * 64])
+def test_baseline_rejects_non_lowercase_sha256_fingerprints(tmp_path: Path, bad_fingerprint: str):
+    path = tmp_path / "baseline.json"
+    path.write_text(json.dumps({"version": 2, "entries": [bad_fingerprint]}), encoding="utf-8", newline="\n")
+    with pytest.raises(ValueError, match="fingerprints"):
+        load_baseline(path)
+
+
+@pytest.mark.parametrize("version", [True, False])
+def test_baseline_rejects_boolean_versions(tmp_path: Path, version: bool):
+    path = tmp_path / "baseline.json"
+    path.write_text(json.dumps({"version": version, "entries": []}), encoding="utf-8", newline="\n")
+    with pytest.raises(ValueError, match="unsupported"):
+        load_baseline(path)
+
+
+@pytest.mark.parametrize("unverified", ["bad", ["g" * 64], ["A" * 64], ["b" * 64]])
+def test_baseline_rejects_invalid_or_non_subset_unverified_entries(tmp_path: Path, unverified):
+    path = tmp_path / "baseline.json"
+    path.write_text(json.dumps({"version": 2, "entries": ["a" * 64], "unverified_entries": unverified}), encoding="utf-8", newline="\n")
+    with pytest.raises(ValueError, match="unverified"):
+        load_baseline(path)
+
+
+def test_baseline_writes_sorted_unverified_entries_and_omits_empty(tmp_path: Path):
+    path = tmp_path / "baseline.json"
+    entries = {"a" * 64, "b" * 64}
+    write_baseline_entries(path, entries, unverified_entries=["b" * 64])
+    assert json.loads(path.read_text(encoding="utf-8"))["unverified_entries"] == ["b" * 64]
+    write_baseline_entries(path, entries, force=True)
+    assert "unverified_entries" not in json.loads(path.read_text(encoding="utf-8"))
+
+
+def test_baseline_writer_rejects_invalid_or_non_subset_fingerprints(tmp_path: Path):
+    path = tmp_path / "baseline.json"
+    with pytest.raises(ValueError, match="fingerprints"):
+        write_baseline_entries(path, ["g" * 64])
+    with pytest.raises(ValueError, match="unverified"):
+        write_baseline_entries(path, ["a" * 64], unverified_entries=["b" * 64])
+
+
+def test_audit_diff_and_update_distinguish_verified_stale_from_unverified(tmp_path: Path):
+    project = tmp_path / "project"
+    project.mkdir()
+    _write_test_secret(project / "active.py")
+    baseline_path = project / ".promptrecon.baseline.json"
+    assert _baseline_command("create", project, baseline_path).returncode == 0
+    active = json.loads(baseline_path.read_text(encoding="utf-8"))["entries"][0]
+    unverified = "a" * 64
+    verified_stale = "b" * 64
+    config_fingerprint = json.loads(baseline_path.read_text(encoding="utf-8"))["config_fingerprint"]
+    write_baseline_entries(
+        baseline_path, [active, unverified, verified_stale], force=True,
+        scope=BaselineScope("worktree"), config_fingerprint=config_fingerprint,
+        unverified_entries=[unverified],
+    )
+
+    for action in ("audit", "diff"):
+        result = _baseline_command(action, project, baseline_path)
+        assert "stale=1, unverified=1" in result.stdout
+        if action == "diff":
+            assert "- " + verified_stale[:12] in result.stdout
+            assert "? " + unverified[:12] in result.stdout
+    updated = _baseline_command("update", project, baseline_path)
+    assert "removed/stale=1, unverified=1" in updated.stdout
+    payload = json.loads(baseline_path.read_text(encoding="utf-8"))
+    assert verified_stale not in payload["entries"]
+    assert payload["unverified_entries"] == [unverified]
+
+
+def test_config_switch_updates_preserve_unverified_entries_until_verified(tmp_path: Path):
+    project = tmp_path / "project"
+    project.mkdir()
+    old_path = project / "old.py"
+    new_path = project / "new.py"
+    _write_test_secret(old_path)
+    config_path = project / ".promptrecon.toml"
+    config_path.write_text('[scan]\nexclude = ["new.py"]\n', encoding="utf-8", newline="\n")
+    baseline_path = project / ".promptrecon.baseline.json"
+    assert _baseline_command("create", project, baseline_path).returncode == 0
+    original = set(json.loads(baseline_path.read_text(encoding="utf-8"))["entries"])
+
+    _write_test_secret(new_path, "new-secret-value-5678")
+    config_path.write_text('[scan]\nexclude = ["old.py"]\n', encoding="utf-8", newline="\n")
+    assert _baseline_command("update", project, baseline_path).returncode == 0
+    payload = json.loads(baseline_path.read_text(encoding="utf-8"))
+    protected = set(payload["unverified_entries"])
+    assert original <= protected
+    for _ in range(3):
+        assert _baseline_command("update", project, baseline_path).returncode == 0
+    final_payload = json.loads(baseline_path.read_text(encoding="utf-8"))
+    assert protected <= set(final_payload["entries"])
+    assert protected <= set(final_payload["unverified_entries"])
+
+    config_path.write_text('[scan]\nexclude = ["new.py"]\n', encoding="utf-8", newline="\n")
+    for action in ("update", "audit", "diff", "update"):
+        result = _baseline_command(action, project, baseline_path)
+        assert result.returncode in (0, 1)
+        if action in ("audit", "diff"):
+            assert "unverified=" in result.stdout
+    final_payload = json.loads(baseline_path.read_text(encoding="utf-8"))
+    assert protected <= set(final_payload["entries"])
+    assert len(final_payload["unverified_entries"]) == 1
+    assert _baseline_command("prune", project, baseline_path).returncode == 2
+
+
+def test_config_a_b_c_to_a_cycle_preserves_all_entries_and_diff_details(tmp_path: Path):
+    project = tmp_path / "project"
+    project.mkdir()
+    _write_test_secret(project / "a.py", "alpha-secret-value-1111")
+    _write_test_secret(project / "b.py", "bravo-secret-value-2222")
+    _write_test_secret(project / "c.py", "charlie-secret-value-3333")
+    config_path = project / ".promptrecon.toml"
+    baseline_path = project / ".promptrecon.baseline.json"
+
+    config_path.write_text('[scan]\nexclude = ["b.py", "c.py"]\n', encoding="utf-8", newline="\n")
+    assert _baseline_command("create", project, baseline_path).returncode == 0
+    fp_a = set(json.loads(baseline_path.read_text(encoding="utf-8"))["entries"])
+
+    config_path.write_text('[scan]\nexclude = ["a.py", "c.py"]\n', encoding="utf-8", newline="\n")
+    assert _baseline_command("update", project, baseline_path).returncode == 0
+    after_b = json.loads(baseline_path.read_text(encoding="utf-8"))
+    assert len(after_b["entries"]) == 2
+    assert set(after_b["unverified_entries"]) == fp_a
+
+    config_path.write_text('[scan]\nexclude = ["a.py", "b.py"]\n', encoding="utf-8", newline="\n")
+    assert _baseline_command("update", project, baseline_path).returncode == 0
+    after_c = json.loads(baseline_path.read_text(encoding="utf-8"))
+    assert len(after_c["entries"]) == 3
+    assert set(after_c["unverified_entries"]) == set(after_b["entries"])
+
+    config_path.write_text('[scan]\nexclude = ["b.py", "c.py"]\n', encoding="utf-8", newline="\n")
+    diff_out = _baseline_command("diff", project, baseline_path)
+    assert diff_out.returncode == 0
+    assert "active=1, added=0, unverified=2" in diff_out.stdout
+    assert "  = " in diff_out.stdout
+    assert "? " in diff_out.stdout
+    for _ in range(2):
+        assert _baseline_command("update", project, baseline_path).returncode == 0
+    final_payload = json.loads(baseline_path.read_text(encoding="utf-8"))
+    assert set(final_payload["entries"]) == set(after_c["entries"])
+    assert set(final_payload["unverified_entries"]) == set(after_c["entries"]) - fp_a
+    assert _baseline_command("prune", project, baseline_path).returncode == 2
+
+
+def test_partial_update_preserves_whole_repo_unverified_entries(tmp_path: Path, capsys):
+    project = tmp_path / "project"
+    nested = project / "nested"
+    nested.mkdir(parents=True)
+    _write_test_secret(nested / "partial.py", "partial-secret-value-9876")
+    baseline_path = project / ".promptrecon.baseline.json"
+    protected = "a" * 64
+    write_baseline_entries(
+        baseline_path, [protected], scope=BaselineScope("worktree"),
+        config_fingerprint="b" * 64, unverified_entries=[protected],
+    )
+
+    args = cli_module.build_parser().parse_args(["baseline", "update", str(nested), "--baseline", str(baseline_path)])
+    assert cli_module.cmd_baseline(args) == 0
+    assert "out_of_scope_preserved=1" in capsys.readouterr().out
+    assert cli_module.cmd_baseline(args) == 0
+    capsys.readouterr()
+    audit_args = cli_module.build_parser().parse_args(["baseline", "audit", str(nested), "--baseline", str(baseline_path)])
+    assert cli_module.cmd_baseline(audit_args) == 0
+    assert "out_of_scope=" in capsys.readouterr().out
+    payload = json.loads(baseline_path.read_text(encoding="utf-8"))
+    assert protected in payload["entries"]
+    assert protected in payload["unverified_entries"]
+    assert set(payload["unverified_entries"]) <= set(payload["entries"])
+
+
+def test_direct_legacy_update_migrates_before_prune(tmp_path: Path, capsys):
+    project = tmp_path / "project"
+    project.mkdir()
+    _write_test_secret(project / "active.py")
+    baseline_path = project / ".promptrecon.baseline.json"
+    baseline_path.write_text(json.dumps({"version": 1, "entries": ["a" * 64]}), encoding="utf-8", newline="\n")
+    prune_args = cli_module.build_parser().parse_args(["baseline", "prune", str(project), "--baseline", str(baseline_path)])
+    with pytest.raises(ValueError, match="run baseline update first"):
+        cli_module.cmd_baseline(prune_args)
+    update_args = cli_module.build_parser().parse_args(["baseline", "update", str(project), "--baseline", str(baseline_path)])
+    assert cli_module.cmd_baseline(update_args) == 0
+    assert "unverified=1" in capsys.readouterr().out
+    migrated = json.loads(baseline_path.read_text(encoding="utf-8"))
+    assert migrated["version"] == 2
+    assert "unverified_entries" not in migrated
+    assert cli_module.cmd_baseline(prune_args) == 0
+
+
+def test_direct_baseline_updates_cover_clean_and_conservative_state_transitions(tmp_path: Path, capsys):
+    project = tmp_path / "project"
+    project.mkdir()
+    _write_test_secret(project / "active.py")
+    baseline_path = project / ".promptrecon.baseline.json"
+
+    create_args = cli_module.build_parser().parse_args(["baseline", "create", str(project), "--baseline", str(baseline_path)])
+    assert cli_module.cmd_baseline(create_args) == 0
+    create_output = capsys.readouterr().out
+    assert "Wrote 1 fingerprint(s)" in create_output
+
+    config_path = project / ".promptrecon.toml"
+    config_path.write_text("[scan]\nmax_file_size = 1024\n", encoding="utf-8", newline="\n")
+    update_args = cli_module.build_parser().parse_args(["baseline", "update", str(project), "--baseline", str(baseline_path)])
+    assert cli_module.cmd_baseline(update_args) == 0
+    conservative_output = capsys.readouterr().out
+    assert "unverified=0" in conservative_output
+
+    assert cli_module.cmd_baseline(update_args) == 0
+    clean_output = capsys.readouterr().out
+    assert "active/retained=1, added=0, removed/stale=0" in clean_output
+
+
+def test_worktree_ignore_snapshot_is_shared_with_config_fingerprint(tmp_path: Path, monkeypatch):
+    project = tmp_path / "project"
+    project.mkdir()
+    ignore = project / ".promptignore"
+    ignore.write_text("first-pattern\n", encoding="utf-8", newline="\n")
+    (project / ".gitignore").write_text("git-pattern\n", encoding="utf-8", newline="\n")
+    args = argparse.Namespace(
+        directory=str(project), path=None, config=None, baseline=None, staged=False,
+        history=False, ref="--all", rules_dir=None,
+    )
+    original_build = cli_module.build_ignore_spec
+    seen = {}
+
+    def capture_build(root, excludes, *, ignore_file_texts=None):
+        seen["texts"] = ignore_file_texts
+        ignore.write_text("second-pattern\n", encoding="utf-8", newline="\n")
+        return original_build(root, excludes, ignore_file_texts=ignore_file_texts)
+
+    monkeypatch.setattr(cli_module, "build_ignore_spec", capture_build)
+    cli_module._scan_with_rules(args)
+    assert args._scan_ignore_texts == seen["texts"] == {
+        ".gitignore": "git-pattern\n", ".promptignore": "first-pattern\n",
+    }
+    assert cli_module._config_fingerprint(args._scan_config, project, args._scan_ignore_texts) == cli_module._config_fingerprint(
+        args._scan_config, project, seen["texts"]
+    )
+
+
+@pytest.mark.parametrize(("read_data", "expected_unverified"), [(b"x", 1), (b"\0", 0)])
+def test_worktree_file_growing_after_stat_counts_only_text_as_unverified(tmp_path: Path, monkeypatch, read_data: bytes, expected_unverified: int):
+    project = tmp_path / "project"
+    project.mkdir()
+    growing = project / "growing.txt"
+    growing.write_text("small", encoding="utf-8")
+    original_open = Path.open
+
+    class GrowingReader:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+        def read(self, size=-1):
+            return read_data * (size + 1)
+
+    def growing_open(path, *args, **kwargs):
+        if path == growing:
+            return GrowingReader()
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", growing_open)
+    result = scan_worktree(
+        ScanOptions(root=project, max_file_size=8, project_root=project),
+        builtin_rules(), build_ignore_spec(project, []),
+    )
+    assert result.unverified_files == expected_unverified
+
+
 @pytest.mark.parametrize("legacy_version", [1, 2])
 def test_legacy_baseline_requires_update_before_prune(tmp_path: Path, legacy_version: int):
     project = tmp_path / "project"

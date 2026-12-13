@@ -68,6 +68,14 @@ def _config_fingerprint(config: Config, root: Path, ignore_texts: dict[str, str]
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
+def _worktree_ignore_file_texts(root: Path) -> dict[str, str]:
+    return {
+        name: (root / name).read_text(encoding="utf-8", errors="replace")
+        for name in (".gitignore", ".promptignore")
+        if (root / name).is_file()
+    }
+
+
 def _scan_with_rules(args: argparse.Namespace, *, use_baseline: bool = True) -> tuple[ScanResult, tuple[Rule, ...]]:
     target = Path(getattr(args, "directory", None) or getattr(args, "path", None) or ".")
     context = getattr(args, "_scan_context", None)
@@ -90,7 +98,7 @@ def _scan_with_rules(args: argparse.Namespace, *, use_baseline: bool = True) -> 
     baseline = load_baseline(Path(args.baseline), require_exists=True) if use_baseline and args.baseline else None
     options = ScanOptions(root=context.target, max_file_size=config.max_file_size, source=context.source, project_root=context.project_root)
     rules = _rules(config, args.rules_dir)
-    ignore_texts = staged_ignore_file_texts(context.project_root) if args.staged else None
+    ignore_texts = staged_ignore_file_texts(context.project_root) if args.staged else _worktree_ignore_file_texts(context.project_root)
     args._scan_config = config
     args._scan_ignore_texts = ignore_texts
     ignore_spec = build_ignore_spec(
@@ -427,54 +435,84 @@ def cmd_baseline(args: argparse.Namespace) -> int:
     config_fingerprint = _config_fingerprint(config, context.project_root, staged_texts)
     config_mismatch = existing is not None and existing.config_fingerprint is not None and existing.config_fingerprint != config_fingerprint
     missing_config = existing is not None and existing.config_fingerprint is None
-    conservative = config_mismatch or missing_config or result.unverified_files > 0
+    unverified_scan = result.unverified_files > 0
+    conservative = config_mismatch or missing_config or unverified_scan
     if args.action == "create":
         write_baseline(baseline_path, result.findings, force=args.force, scope=current_scope, config_fingerprint=config_fingerprint)
         print(f"Wrote {len({finding.fingerprint for finding in result.findings})} fingerprint(s) to {baseline_path}.")
         return 0
 
     assert existing is not None
-    if args.action == "prune" and (config_mismatch or result.unverified_files > 0 or missing_config):
-        why = "baseline has no config_fingerprint; run baseline update first" if missing_config else "configuration changed or files could not be verified"
-        raise ValueError(f"baseline prune is not allowed: {why}")
     diff = compare_baseline(existing, result.findings)
+    partial_or_mismatch = partial_scope or scope_mismatch
+    if partial_or_mismatch:
+        unverified_set: frozenset[str] = frozenset()
+        verified_stale: frozenset[str] = frozenset()
+    elif conservative:
+        unverified_set = diff.stale
+        verified_stale = frozenset()
+    else:
+        unverified_set = diff.stale & existing.unverified_entries
+        verified_stale = diff.stale - existing.unverified_entries
     if args.action == "update":
-        partial_update = partial_scope or scope_mismatch
-        preserve = partial_update or conservative
-        entries = (existing.entries | diff.added) if preserve else (diff.active | diff.added)
-        saved_scope = existing.scope if partial_update and existing.scope is not None else current_scope
-        saved_config_fingerprint = existing.config_fingerprint if partial_update else config_fingerprint
-        write_baseline_entries(baseline_path, entries, force=True, scope=saved_scope, config_fingerprint=saved_config_fingerprint)
-        if preserve:
-            preserved_label = "out_of_scope_preserved" if partial_update else "unverified"
+        if partial_or_mismatch:
+            entries = existing.entries | diff.added
+            saved_scope = existing.scope if existing.scope is not None else current_scope
+            saved_config_fingerprint = existing.config_fingerprint
+            if diff.added and (config_mismatch or missing_config or unverified_scan or (existing.scope is not None and existing.scope.type != current_scope.type)):
+                saved_unverified_entries = existing.unverified_entries | diff.added
+            else:
+                saved_unverified_entries = existing.unverified_entries
+            write_baseline_entries(
+                baseline_path, entries, force=True, scope=saved_scope,
+                config_fingerprint=saved_config_fingerprint, unverified_entries=saved_unverified_entries,
+            )
             print(
                 f"Updated baseline ({scope_label} scope): wrote {len(entries)} fingerprint(s); "
                 f"retained={len(existing.entries)}, added={len(diff.added)}, "
-                f"{preserved_label}={len(diff.stale)}."
+                f"out_of_scope_preserved={len(diff.stale)}."
+            )
+            return 0
+
+        entries = diff.active | diff.added | unverified_set
+        saved_unverified_entries = frozenset() if missing_config and not unverified_scan else unverified_set
+        write_baseline_entries(
+            baseline_path, entries, force=True, scope=current_scope,
+            config_fingerprint=config_fingerprint, unverified_entries=saved_unverified_entries,
+        )
+        if unverified_set or conservative:
+            print(
+                f"Updated baseline ({scope_label} scope): wrote {len(entries)} fingerprint(s); "
+                f"retained={len(existing.entries)}, added={len(diff.added)}, "
+                + (f"removed/stale={len(verified_stale)}, " if verified_stale else "")
+                + f"unverified={len(unverified_set)}."
             )
         else:
             print(
                 f"Updated baseline: wrote {len(entries)} fingerprint(s); "
                 f"active/retained={len(diff.active)}, added={len(diff.added)}, "
-                f"removed/stale={len(diff.stale)}."
+                f"removed/stale={len(verified_stale)}."
             )
         return 0
     if args.action == "prune":
+        if partial_or_mismatch or conservative or unverified_set:
+            why = "baseline has no config_fingerprint; run baseline update first" if missing_config else "configuration changed or files could not be verified"
+            raise ValueError(f"baseline prune is not allowed: {why}")
         write_baseline_entries(baseline_path, diff.active, force=True, scope=current_scope, config_fingerprint=config_fingerprint)
         print(
-            f"Pruned {len(diff.stale)} stale fingerprint(s); "
+            f"Pruned {len(verified_stale)} stale fingerprint(s); "
             f"active/remaining={len(diff.active)}; "
             f"left {len(diff.added)} new fingerprint(s) unbaselined."
         )
         return 0
     if args.action == "audit":
-        if partial_scope or scope_mismatch:
+        if partial_or_mismatch:
             print(
                 f"Baseline contains {len(existing.entries)} fingerprint(s); "
                 f"active={len(diff.active)}, out_of_scope={len(diff.stale)}, new={len(diff.added)}."
             )
-        elif conservative:
-            print(f"Baseline contains {len(existing.entries)} fingerprint(s); active={len(diff.active)}, unverified={len(diff.stale)}, new={len(diff.added)} (conservative inference).")
+        elif conservative or unverified_set:
+            print(f"Baseline contains {len(existing.entries)} fingerprint(s); active={len(diff.active)}, " + (f"stale={len(verified_stale)}, " if verified_stale else "") + f"unverified={len(unverified_set)}, new={len(diff.added)} (conservative inference).")
         else:
             print(
                 f"Baseline contains {len(existing.entries)} fingerprint(s); "
@@ -482,13 +520,31 @@ def cmd_baseline(args: argparse.Namespace) -> int:
             )
         return 1 if diff.added else 0
 
-    print(f"Baseline diff: active={len(diff.active)}, added={len(diff.added)}, stale={len(diff.stale)}.")
+    if partial_or_mismatch:
+        print(f"Baseline diff: active={len(diff.active)}, added={len(diff.added)}, out_of_scope={len(diff.stale)}.")
+    elif conservative or unverified_set:
+        print(
+            f"Baseline diff: active={len(diff.active)}, added={len(diff.added)}, "
+            + (f"stale={len(verified_stale)}, " if verified_stale else "")
+            + f"unverified={len(unverified_set)} (conservative inference)."
+        )
+    else:
+        print(f"Baseline diff: active={len(diff.active)}, added={len(diff.added)}, stale={len(verified_stale)}.")
     for fingerprint in sorted(diff.active):
         print(f"  = {fingerprint[:12]}")
     for fingerprint in sorted(diff.added):
         print(f"+ {fingerprint[:12]}")
-    for fingerprint in sorted(diff.stale):
-        print(f"- {fingerprint[:12]}")
+    if partial_or_mismatch:
+        for fingerprint in sorted(diff.stale):
+            print(f"? {fingerprint[:12]}")
+    elif conservative or unverified_set:
+        for fingerprint in sorted(verified_stale):
+            print(f"- {fingerprint[:12]}")
+        for fingerprint in sorted(unverified_set):
+            print(f"? {fingerprint[:12]}")
+    else:
+        for fingerprint in sorted(verified_stale):
+            print(f"- {fingerprint[:12]}")
     return 0
 
 
@@ -579,8 +635,9 @@ def build_parser() -> argparse.ArgumentParser:
     baseline.add_argument("--force", action="store_true")
     baseline.add_argument("--config")
     baseline.add_argument("--rules-dir")
-    baseline.add_argument("--staged", action="store_true")
-    baseline.add_argument("--history", action="store_true")
+    mode = baseline.add_mutually_exclusive_group()
+    mode.add_argument("--staged", action="store_true")
+    mode.add_argument("--history", action="store_true")
     baseline.add_argument("--ref", default="--all")
     hook = sub.add_parser("hook", help="manage a Git pre-commit hook")
     hook.add_argument("action", choices=("run", "install", "uninstall"))
