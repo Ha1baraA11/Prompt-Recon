@@ -126,11 +126,7 @@ def _verify_semantic_patch(
     ]
     if len(expected_candidates) != 1:
         raise ValueError("cannot verify patched assignment semantics")
-    expected_candidates[0].value = ast.Subscript(
-        value=ast.Attribute(value=ast.Name(id="os", ctx=ast.Load()), attr="environ", ctx=ast.Load()),
-        slice=ast.Constant(value=env_var),
-        ctx=ast.Load(),
-    )
+    expected_candidates[0].value = ast.parse(f'os.environ["{env_var}"]', mode="eval").body
 
     if added_import:
         expected_index = _module_import_index(original_tree, _physical_lines(original_text))
@@ -150,7 +146,7 @@ def _verify_semantic_patch(
             if not isinstance(statement, ast.ImportFrom) or statement.module != "__future__":
                 break
             statement_index += 1
-        expected_tree.body.insert(statement_index, ast.Import(names=[ast.alias(name="os", asname=None)]))
+        expected_tree.body.insert(statement_index, ast.parse("import os\n").body[0])
     elif import_line is not None:
         raise ValueError("unexpected import position in patch preview")
 
