@@ -1,0 +1,243 @@
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from promptrecon import __version__
+from promptrecon.baseline import write_baseline_entries
+from promptrecon.config import load_config
+from promptrecon.models import Finding, ScanResult, Severity
+from promptrecon.reporters import render_report
+from promptrecon.rules.defaults import builtin_rules
+
+
+def _run(*arguments: str, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, "-m", "promptrecon", *arguments],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def _init_git_repo(path: Path) -> None:
+    path.mkdir(parents=True)
+    environment = {
+        **os.environ,
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_SYSTEM": os.devnull,
+    }
+    subprocess.run(["git", "init"], cwd=path, check=True, capture_output=True, env=environment)
+
+
+def _severity_config(path: Path) -> Path:
+    config = path / ".promptrecon.toml"
+    config.write_text(
+        '[[rule]]\n'
+        'id = "low_marker"\n'
+        'description = "Low marker"\n'
+        'pattern = "LOWMARK-[A-Z]{8}"\n'
+        'severity = "low"\n'
+        '\n'
+        '[[rule]]\n'
+        'id = "high_marker"\n'
+        'description = "High marker"\n'
+        'pattern = "HIGHMARK-[A-Z]{8}"\n'
+        'severity = "high"\n',
+        encoding="utf-8",
+    )
+    return config
+
+
+def test_top_level_version_flag():
+    result = _run("--version")
+
+    assert result.returncode == 0
+    assert result.stdout.strip() == f"promptrecon {__version__}"
+
+
+def test_init_creates_directory_and_explicit_toml_targets_and_refuses_overwrite(tmp_path: Path):
+    project = tmp_path / "project"
+    created = _run("init", str(project))
+
+    assert created.returncode == 0
+    directory_config = project / ".promptrecon.toml"
+    assert created.stdout.strip() == f"Created {directory_config}."
+    assert load_config(directory_config).max_file_size == 2 * 1024 * 1024
+    starter = directory_config.read_text(encoding="utf-8")
+    assert "exclude = []" in starter
+    assert "disable_rules = []" in starter
+    assert "# [[rule]]" in starter
+
+    explicit_config = tmp_path / "custom.toml"
+    assert _run("init", str(explicit_config)).returncode == 0
+    assert load_config(explicit_config).rules == ()
+
+    blocked = _run("init", str(explicit_config))
+    assert blocked.returncode == 2
+    assert "use --force" in blocked.stderr
+
+    explicit_config.write_text("invalid = [\n", encoding="utf-8")
+    replaced = _run("init", str(explicit_config), "--force")
+    assert replaced.returncode == 0
+    assert load_config(explicit_config).max_file_size == 2 * 1024 * 1024
+
+
+def test_doctor_reports_healthy_repository_and_tooling(tmp_path: Path):
+    if shutil.which("git") is None:
+        pytest.skip("Git is required for the repository health check")
+    repository = tmp_path / "repo"
+    _init_git_repo(repository)
+
+    result = _run("doctor", str(repository))
+
+    assert result.returncode == 0
+    assert f"[OK] Prompt-Recon {__version__} on Python {sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}" in result.stdout
+    assert "[OK] Target:" in result.stdout
+    assert "[OK] Config: using defaults" in result.stdout
+    assert "[OK] Baseline: not configured" in result.stdout
+    assert "[OK] Rules: built-in=" in result.stdout
+    assert "[OK] Git repository:" in result.stdout
+    assert "[WARN] Pre-commit hook: not installed" in result.stdout
+
+
+def test_doctor_recognizes_managed_hook(tmp_path: Path):
+    repository = tmp_path / "repo"
+    _init_git_repo(repository)
+    hook = repository / ".git" / "hooks" / "pre-commit"
+    hook.write_text("#!/bin/sh\n# Managed by Prompt-Recon\n", encoding="utf-8")
+
+    result = _run("doctor", str(repository))
+
+    assert result.returncode == 0
+    assert "[OK] Pre-commit hook: managed by Prompt-Recon" in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("option", "contents"),
+    [("--config", "not = [\n"), ("--baseline", "not json\n")],
+)
+def test_doctor_returns_two_for_invalid_config_or_baseline(tmp_path: Path, option: str, contents: str):
+    repository = tmp_path / "repo"
+    repository.mkdir()
+    invalid = tmp_path / ("invalid.toml" if option == "--config" else "invalid.json")
+    invalid.write_text(contents, encoding="utf-8")
+
+    result = _run("doctor", str(repository), option, str(invalid))
+
+    assert result.returncode == 2
+    assert "[ERROR]" in result.stdout
+    expected_check = "Config" if option == "--config" else "Baseline"
+    assert expected_check in result.stdout
+
+
+def test_rules_list_default_table_and_json_with_custom_disabled_rules(tmp_path: Path):
+    default_table = _run("rules", "list")
+
+    assert default_table.returncode == 0
+    assert all(heading in default_table.stdout for heading in ("ID", "Severity", "Confidence", "Source", "Status", "Description"))
+    assert "generic_secret" in default_table.stdout
+    assert "builtin" in default_table.stdout
+
+    config = tmp_path / "rules.toml"
+    config.write_text(
+        '[scan]\n'
+        'disable_rules = ["generic_secret", "custom_marker"]\n'
+        '\n'
+        '[[rule]]\n'
+        'id = "custom_marker"\n'
+        'description = "Custom marker"\n'
+        'pattern = "CUSTOMMARK-[A-Z]{8}"\n'
+        'severity = "medium"\n',
+        encoding="utf-8",
+    )
+    table = _run("rules", "list", "--config", str(config))
+    payload_result = _run("rules", "list", "--config", str(config), "--format", "json")
+
+    assert table.returncode == 0
+    assert "custom_marker" in table.stdout
+    assert "disabled" in table.stdout
+    assert payload_result.returncode == 0
+    rules = json.loads(payload_result.stdout)
+    custom = next(rule for rule in rules if rule["id"] == "custom_marker")
+    builtin = next(rule for rule in rules if rule["id"] == "generic_secret")
+    assert custom["source"] == "custom"
+    assert custom["enabled"] is False
+    assert builtin["source"] == "builtin"
+    assert builtin["enabled"] is False
+
+
+def test_scan_min_severity_filters_reported_findings_and_fail_on_sets_exit_threshold(tmp_path: Path):
+    _severity_config(tmp_path)
+    source = tmp_path / "sample.txt"
+    source.write_text("LOWMARK-ABCDEFGH\nHIGHMARK-ABCDEFGH\n", encoding="utf-8")
+
+    filtered = _run("scan", str(source), "--min-severity", "high")
+    threshold = _run("scan", str(source), "--fail-on", "critical")
+
+    assert filtered.returncode == 1
+    assert "high_marker" in filtered.stdout
+    assert "low_marker" not in filtered.stdout
+    assert threshold.returncode == 0
+    assert "low_marker" in threshold.stdout
+    assert "high_marker" in threshold.stdout
+
+
+def test_scan_verbose_diagnostics_and_quiet_output(tmp_path: Path):
+    config = _severity_config(tmp_path)
+    source = tmp_path / "sample.txt"
+    source.write_text("HIGHMARK-ABCDEFGH\n", encoding="utf-8")
+    baseline = tmp_path / "baseline.json"
+    write_baseline_entries(baseline, ["a" * 64])
+
+    verbose = _run("scan", str(source), "--baseline", str(baseline), "--verbose")
+
+    assert verbose.returncode == 1
+    assert f"Target: {source}" in verbose.stderr
+    assert "Mode: worktree" in verbose.stderr
+    assert f"Config: {config} (found)" in verbose.stderr
+    assert f"Active rules: {len(builtin_rules()) + 2}" in verbose.stderr
+    assert f"Baseline: {baseline} (1 entries)" in verbose.stderr
+    assert "scanned=1" in verbose.stderr
+    assert "findings=1" in verbose.stderr
+    assert "errors=0" in verbose.stderr
+
+    quiet = _run("scan", str(source), "--quiet")
+
+    assert quiet.returncode == 1
+    assert len(quiet.stdout.splitlines()) == 1
+    assert quiet.stdout.startswith("[high] sample.txt:1 high_marker ")
+    assert "Prompt-Recon findings" not in quiet.stdout
+    assert "Scanned " not in quiet.stdout
+
+    clean = tmp_path / "clean.txt"
+    clean.write_text("ordinary content\n", encoding="utf-8")
+    quiet_clean = _run("scan", str(clean), "--quiet")
+
+    assert quiet_clean.returncode == 0
+    assert quiet_clean.stdout == ""
+
+
+def test_scan_verbose_and_quiet_are_mutually_exclusive():
+    result = _run("scan", "--verbose", "--quiet")
+
+    assert result.returncode == 2
+    assert "not allowed with argument" in result.stderr
+
+
+def test_quiet_report_keeps_errors_on_stderr(capsys: pytest.CaptureFixture[str]):
+    path = f"nested/{'x' * 120}.txt"
+    finding = Finding("sample_rule", path, 1, Severity.HIGH, 1.0, "[REDACTED]", "a" * 64)
+
+    render_report(ScanResult(findings=[finding], errors=["cannot read other.txt"]), "console", None, quiet=True)
+
+    captured = capsys.readouterr()
+    assert captured.out == f"[high] {path}:1 sample_rule [REDACTED]\n"
+    assert "Prompt-Recon error: cannot read other.txt" in captured.err

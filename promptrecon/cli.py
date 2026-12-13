@@ -3,16 +3,24 @@
 from __future__ import annotations
 
 import argparse
+import json
+import os
+import shutil
 import stat
 import sys
+import tempfile
 import warnings
 from pathlib import Path
 
+from rich.console import Console
+from rich.table import Table
+
+from . import __version__
 from .baseline import compare_baseline, load_baseline, write_baseline, write_baseline_entries
-from .config import load_config
+from .config import Config, load_config
 from .core import build_ignore_spec, scan_worktree
 from .git import GitError, repo_root, scan_history, scan_staged
-from .models import Rule, ScanOptions, ScanResult
+from .models import Rule, ScanOptions, ScanResult, Severity
 from .remediation import apply_python_patch, plan_python_patch
 from .reporters import render_report
 from .rules.defaults import builtin_rules
@@ -55,6 +63,10 @@ def _scan(args: argparse.Namespace, *, use_baseline: bool = True) -> ScanResult:
 
 def cmd_scan(args: argparse.Namespace) -> int:
     result, rules = _scan_with_rules(args)
+    if args.min_severity:
+        min_severity = Severity(args.min_severity)
+        result.findings = [finding for finding in result.findings if finding.severity.rank >= min_severity.rank]
+
     fmt = args.format
     output = args.output
     for legacy, legacy_format in ((args.jsonl, "jsonl"), (args.csv, "csv"), (args.md, "markdown")):
@@ -62,10 +74,217 @@ def cmd_scan(args: argparse.Namespace) -> int:
             if args.format != "console" or args.output:
                 raise ValueError("legacy output flags cannot be combined with --format/--output")
             fmt, output = legacy_format, legacy
-    render_report(result, fmt, output, rules=rules)
+    if args.verbose:
+        _print_scan_diagnostics(args, result, rules)
+    render_report(result, fmt, output, rules=rules, quiet=args.quiet)
     if result.errors:
         return 2
+    if args.fail_on:
+        fail_severity = Severity(args.fail_on)
+        return int(any(finding.severity.rank >= fail_severity.rank for finding in result.findings))
     return 1 if result.findings else 0
+
+
+def _print_scan_diagnostics(args: argparse.Namespace, result: ScanResult, rules: tuple[Rule, ...]) -> None:
+    target = Path(args.directory or args.path or ".")
+    config_root = target.parent if target.is_file() else target
+    config_path = Path(args.config) if args.config else config_root / ".promptrecon.toml"
+    if args.staged:
+        mode = "staged"
+    elif args.history:
+        mode = f"history ({args.ref})"
+    else:
+        mode = "worktree"
+
+    baseline_path = Path(args.baseline) if args.baseline else None
+    baseline = load_baseline(baseline_path) if baseline_path else None
+    config_state = "found" if config_path.is_file() else "not found; using defaults"
+    baseline_state = f"{baseline_path} ({len(baseline.entries) if baseline else 0} entries)" if baseline_path else "not configured (0 entries)"
+    print(f"Target: {target}", file=sys.stderr)
+    print(f"Mode: {mode}", file=sys.stderr)
+    print(f"Config: {config_path} ({config_state})", file=sys.stderr)
+    print(f"Active rules: {len(rules)}", file=sys.stderr)
+    print(f"Baseline: {baseline_state}", file=sys.stderr)
+    print(
+        "Stats: "
+        f"scanned={result.scanned_files}, skipped={result.skipped_files}, "
+        f"suppressed={result.suppressed_findings}, findings={len(result.findings)}, errors={len(result.errors)}",
+        file=sys.stderr,
+    )
+
+
+def cmd_init(args: argparse.Namespace) -> int:
+    requested_path = Path(args.path)
+    target = requested_path if str(args.path).endswith(".toml") else requested_path / ".promptrecon.toml"
+    if target.exists() and not args.force:
+        raise FileExistsError(f"{target} already exists; use --force to replace it")
+
+    starter = """# Prompt-Recon configuration.
+# See the Prompt-Recon documentation for scan and rule options.
+
+[scan]
+# Paths and patterns to exclude from scanning.
+exclude = []
+# Rule IDs to disable, including built-in and custom rules.
+disable_rules = []
+# Maximum file size in bytes for a file to be scanned.
+max_file_size = 2097152
+
+# Add a custom data-only rule by uncommenting and editing this example.
+# [[rule]]
+# id = "internal_token"
+# description = "Internal service token"
+# pattern = "\\bint_[A-Za-z0-9]{24,}\\b"
+# severity = "high"
+# confidence = 0.9
+"""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            "w", encoding="utf-8", dir=target.parent, prefix=f".{target.name}.", delete=False
+        ) as handle:
+            temporary_path = Path(handle.name)
+            handle.write(starter)
+            handle.flush()
+        os.replace(temporary_path, target)
+    except BaseException:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
+        raise
+    print(f"Created {target}.")
+    return 0
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    target = Path(args.path)
+    errors = 0
+    print(
+        f"[OK] Prompt-Recon {__version__} on Python "
+        f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+    )
+    if target.exists():
+        print(f"[OK] Target: {target} exists")
+    else:
+        print(f"[ERROR] Target: {target} does not exist")
+        errors += 1
+
+    config_root = target.parent if target.is_file() else target
+    config_path = Path(args.config) if args.config else config_root / ".promptrecon.toml"
+    try:
+        config = load_config(config_path)
+    except (OSError, ValueError) as exc:
+        print(f"[ERROR] Config {config_path}: {exc}")
+        config = Config()
+        errors += 1
+    else:
+        if config_path.is_file():
+            print(f"[OK] Config {config_path}: valid")
+        else:
+            print(f"[OK] Config: using defaults (no file at {config_path})")
+
+    baseline_path = Path(args.baseline) if args.baseline else config_root / ".promptrecon.baseline.json"
+    try:
+        baseline = load_baseline(baseline_path)
+    except (OSError, ValueError) as exc:
+        print(f"[ERROR] Baseline {baseline_path}: {exc}")
+        errors += 1
+    else:
+        if baseline_path.exists():
+            print(f"[OK] Baseline {baseline_path}: {len(baseline.entries)} entries")
+        elif args.baseline:
+            print(f"[WARN] Baseline {baseline_path}: explicitly configured file does not exist")
+        else:
+            print(f"[OK] Baseline: not configured ({baseline_path} does not exist)")
+
+    builtins = builtin_rules()
+    all_rules = (*builtins, *config.rules)
+    disabled_count = sum(rule.id in config.disabled_rules for rule in all_rules)
+    active_count = len(all_rules) - disabled_count
+    print(
+        f"[OK] Rules: built-in={len(builtins)}, custom={len(config.rules)}, "
+        f"disabled={disabled_count}, active={active_count}"
+    )
+
+    git_executable = shutil.which("git")
+    if git_executable is None:
+        print("[WARN] Git: executable not found")
+        repository_root: Path | None = None
+    else:
+        print(f"[OK] Git: executable found at {git_executable}")
+        repository_root = None
+        if target.exists():
+            git_target = target if target.is_dir() else target.parent
+            try:
+                repository_root = repo_root(git_target)
+            except GitError:
+                print("[WARN] Git repository: target is not inside a Git repository")
+            else:
+                print(f"[OK] Git repository: {repository_root}")
+        else:
+            print("[WARN] Git repository: target does not exist; cannot locate repository")
+
+    if repository_root is None:
+        if git_executable is None:
+            print("[WARN] Pre-commit hook: cannot check without Git")
+        else:
+            print("[WARN] Pre-commit hook: cannot check outside a Git repository")
+    else:
+        hook = repository_root / ".git" / "hooks" / "pre-commit"
+        if not hook.exists():
+            print(f"[WARN] Pre-commit hook: not installed ({hook})")
+        else:
+            try:
+                hook_content = hook.read_text(encoding="utf-8", errors="replace")
+            except OSError as exc:
+                print(f"[WARN] Pre-commit hook: cannot read {hook}: {exc}")
+            else:
+                if "# Managed by Prompt-Recon" in hook_content:
+                    print(f"[OK] Pre-commit hook: managed by Prompt-Recon ({hook})")
+                else:
+                    print(f"[WARN] Pre-commit hook: third-party hook found ({hook})")
+    return 2 if errors else 0
+
+
+def cmd_rules_list(args: argparse.Namespace) -> int:
+    config_path = Path(args.config) if args.config else Path(".promptrecon.toml")
+    config = load_config(config_path)
+    rules = [
+        (rule, "builtin", rule.id not in config.disabled_rules)
+        for rule in builtin_rules()
+    ] + [
+        (rule, "custom", rule.id not in config.disabled_rules)
+        for rule in config.rules
+    ]
+    if args.format == "json":
+        payload = [
+            {
+                "id": rule.id,
+                "severity": rule.severity.value,
+                "confidence": rule.confidence,
+                "source": source,
+                "enabled": enabled,
+                "description": rule.description,
+            }
+            for rule, source, enabled in rules
+        ]
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    table = Table()
+    for heading in ("ID", "Severity", "Confidence", "Source", "Status", "Description"):
+        table.add_column(heading)
+    for rule, source, enabled in rules:
+        table.add_row(
+            rule.id,
+            rule.severity.value,
+            f"{rule.confidence:g}",
+            source,
+            "enabled" if enabled else "disabled",
+            rule.description,
+        )
+    Console(file=sys.stdout).print(table)
+    return 0
 
 
 def cmd_baseline(args: argparse.Namespace) -> int:
@@ -170,6 +389,7 @@ def cmd_patch(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Prompt-Recon: offline secrets scanner")
+    parser.add_argument("--version", action="version", version=f"promptrecon {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
     scan = sub.add_parser("scan", help="scan a worktree, staging area, or Git history")
     scan.add_argument("path", nargs="?", default=".")
@@ -186,6 +406,11 @@ def build_parser() -> argparse.ArgumentParser:
     scan.add_argument("--jsonl")
     scan.add_argument("--csv")
     scan.add_argument("--md")
+    scan.add_argument("--min-severity", choices=("low", "medium", "high", "critical"))
+    scan.add_argument("--fail-on", choices=("low", "medium", "high", "critical"))
+    output_mode = scan.add_mutually_exclusive_group()
+    output_mode.add_argument("--verbose", action="store_true")
+    output_mode.add_argument("--quiet", action="store_true")
     baseline = sub.add_parser("baseline", help="create, update, audit, prune, or diff a baseline")
     baseline.add_argument("action", choices=("create", "update", "audit", "prune", "diff"))
     baseline.add_argument("path", nargs="?", default=".")
@@ -205,6 +430,18 @@ def build_parser() -> argparse.ArgumentParser:
     patch.add_argument("--line", type=int)
     patch.add_argument("--env-var")
     patch.add_argument("--apply", action="store_true")
+    init = sub.add_parser("init", help="create a starter .promptrecon.toml")
+    init.add_argument("path", nargs="?", default=".")
+    init.add_argument("--force", action="store_true")
+    doctor = sub.add_parser("doctor", help="check the Prompt-Recon setup")
+    doctor.add_argument("path", nargs="?", default=".")
+    doctor.add_argument("--config")
+    doctor.add_argument("--baseline")
+    rules = sub.add_parser("rules", help="inspect available scan rules")
+    rule_sub = rules.add_subparsers(dest="rules_action", required=True)
+    rules_list = rule_sub.add_parser("list", help="list built-in and custom rules")
+    rules_list.add_argument("--config")
+    rules_list.add_argument("--format", choices=("table", "json"), default="table")
     return parser
 
 
@@ -217,6 +454,14 @@ def main(argv: list[str] | None = None) -> None:
             code = cmd_baseline(args)
         elif args.command == "hook":
             code = cmd_hook(args)
+        elif args.command == "init":
+            code = cmd_init(args)
+        elif args.command == "doctor":
+            code = cmd_doctor(args)
+        elif args.command == "rules":
+            if args.rules_action != "list":
+                raise ValueError(f"unsupported rules action: {args.rules_action}")
+            code = cmd_rules_list(args)
         else:
             code = cmd_patch(args)
     except (ValueError, OSError, GitError) as exc:

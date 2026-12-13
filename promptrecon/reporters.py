@@ -170,9 +170,19 @@ def format_sarif(result: ScanResult, *, rules: Iterable[Rule] | None = None) -> 
     return json.dumps(payload, indent=2) + "\n"
 
 
-def render_console(result: ScanResult, *, console: Console | None = None) -> None:
+def render_console(result: ScanResult, *, console: Console | None = None, quiet: bool = False) -> None:
     """Render a scan result as a human-readable Rich report."""
     console = console or Console()
+    if quiet:
+        for finding in result.findings:
+            console.print(
+                f"[{finding.severity.value}] {finding.path}:{finding.line} "
+                f"{finding.rule_id} {finding.redacted}",
+                markup=False,
+                no_wrap=True,
+                soft_wrap=True,
+            )
+        return
     if not result.findings:
         if result.errors:
             console.print("[yellow]Scan incomplete. No findings were reported.[/yellow]")
@@ -207,12 +217,13 @@ def render_report(
     output: str | None,
     *,
     rules: Iterable[Rule] | None = None,
+    quiet: bool = False,
 ) -> None:
     """Render a report to the console or a UTF-8 output file."""
     for error in result.errors:
         print(f"Prompt-Recon error: {error}", file=sys.stderr)
     if fmt == "console":
-        render_console(result)
+        render_console(result, quiet=quiet)
         return
     if output is None:
         raise ValueError(f"--output is required for {fmt}")

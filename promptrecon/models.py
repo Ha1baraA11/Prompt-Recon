@@ -13,6 +13,16 @@ class Severity(str, Enum):
     HIGH = "high"
     CRITICAL = "critical"
 
+    @property
+    def rank(self) -> int:
+        """Return this severity's numeric ordering for threshold comparisons."""
+        return {
+            Severity.LOW: 0,
+            Severity.MEDIUM: 1,
+            Severity.HIGH: 2,
+            Severity.CRITICAL: 3,
+        }[self]
+
 
 @dataclass(frozen=True)
 class Rule:
