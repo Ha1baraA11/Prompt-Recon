@@ -230,6 +230,17 @@ def scan_worktree(options: ScanOptions, rules: Iterable[Rule], ignore_spec: path
             return
         if file_stat.st_size > options.max_file_size:
             result.skipped_files += 1
+            try:
+                descriptor = os.open(file_path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+                try:
+                    head = os.read(descriptor, 4096)
+                finally:
+                    os.close(descriptor)
+            except OSError as exc:
+                result.errors.append(f"cannot read {relative}: {exc}")
+                return
+            if b"\0" not in head:
+                result.unverified_files += 1
             return
         try:
             with file_path.open("rb") as handle:

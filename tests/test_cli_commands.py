@@ -288,6 +288,24 @@ def test_baseline_prune_refuses_explicit_cross_git_project_baseline(tmp_path: Pa
     assert one_baseline.read_bytes() == before
 
 
+@pytest.mark.parametrize("owner_kind", ["git", "marked"])
+@pytest.mark.parametrize("action", ["create", "update", "prune"])
+def test_baseline_refuses_cross_project_nonexistent_nested_owner(tmp_path: Path, owner_kind: str, action: str):
+    target = tmp_path / "target"
+    owner = tmp_path / "owner"
+    _init_git_repo(target)
+    if owner_kind == "git":
+        _init_git_repo(owner)
+    else:
+        owner.mkdir()
+        (owner / ".promptrecon.toml").write_text("[scan]\n", encoding="utf-8", newline="\n")
+    nested_baseline = owner / "future" / "nested" / ".promptrecon.baseline.json"
+    result = _run("baseline", action, ".", "--baseline", str(nested_baseline), cwd=target)
+    assert result.returncode == 2
+    assert f"baseline {action} is not allowed across different projects" in result.stderr
+    assert not nested_baseline.parent.exists()
+
+
 def test_baseline_prune_refuses_explicit_cross_non_git_project_baseline(tmp_path: Path):
     one = tmp_path / "one"
     two = tmp_path / "two"

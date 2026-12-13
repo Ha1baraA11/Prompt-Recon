@@ -99,9 +99,16 @@ def baseline_owner_root(baseline_path: Path) -> Path | None:
     """Return the project that owns a baseline when its location identifies one."""
     resolved_path = baseline_path.resolve()
     parent = resolved_path.parent
+    ancestor = parent
+    while not ancestor.exists() and ancestor.parent != ancestor:
+        ancestor = ancestor.parent
+    ancestor = ancestor.resolve()
     try:
-        return repo_root(parent).resolve()
+        return repo_root(ancestor).resolve()
     except (GitError, FileNotFoundError):
-        if (parent / ".promptrecon.toml").exists() or resolved_path.name == ".promptrecon.baseline.json":
+        for candidate in (ancestor, *ancestor.parents):
+            if (candidate / ".promptrecon.toml").exists() or (candidate / ".promptrecon.baseline.json").exists():
+                return candidate
+        if resolved_path.name == ".promptrecon.baseline.json":
             return parent
     return None

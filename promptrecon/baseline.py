@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import tempfile
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -60,6 +61,7 @@ class Baseline:
     entries: frozenset[str]
     scope: BaselineScope | None = None
     version: int = BASELINE_VERSION
+    config_fingerprint: str | None = None
 
     def contains(self, finding: Finding) -> bool:
         return finding.fingerprint in self.entries
@@ -101,11 +103,17 @@ def load_baseline(path: Path | None, *, require_exists: bool = False) -> Baselin
             scope = BaselineScope.from_dict(payload["scope"])
         except ValueError as exc:
             raise ValueError(f"invalid baseline scope: {path}") from exc
-    return Baseline(frozenset(entries), scope=scope, version=payload["version"])
+    config_fingerprint = payload.get("config_fingerprint") if payload["version"] == BASELINE_VERSION else None
+    if payload["version"] == BASELINE_VERSION and config_fingerprint is not None and (
+        not isinstance(config_fingerprint, str) or re.fullmatch(r"[0-9a-f]{64}", config_fingerprint) is None
+    ):
+        raise ValueError(f"invalid baseline config fingerprint: {path}")
+    return Baseline(frozenset(entries), scope=scope, version=payload["version"], config_fingerprint=config_fingerprint)
 
 
 def write_baseline_entries(
-    path: Path, entries: Iterable[str], *, force: bool = False, scope: BaselineScope | None = None
+    path: Path, entries: Iterable[str], *, force: bool = False, scope: BaselineScope | None = None,
+    config_fingerprint: str | None = None,
 ) -> None:
     if path.exists() and not force:
         raise FileExistsError(f"baseline already exists: {path}; use --force to replace it")
@@ -118,6 +126,10 @@ def write_baseline_entries(
     }
     if scope is not None:
         payload["scope"] = scope.to_dict()
+    if config_fingerprint is not None:
+        if re.fullmatch(r"[0-9a-f]{64}", config_fingerprint) is None:
+            raise ValueError("invalid baseline config fingerprint")
+        payload["config_fingerprint"] = config_fingerprint
     temporary_path: Path | None = None
     try:
         with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False) as handle:
@@ -137,6 +149,7 @@ def write_baseline_entries(
 
 
 def write_baseline(
-    path: Path, findings: Iterable[Finding], *, force: bool = False, scope: BaselineScope | None = None
+    path: Path, findings: Iterable[Finding], *, force: bool = False, scope: BaselineScope | None = None,
+    config_fingerprint: str | None = None,
 ) -> None:
-    write_baseline_entries(path, (finding.fingerprint for finding in findings), force=force, scope=scope)
+    write_baseline_entries(path, (finding.fingerprint for finding in findings), force=force, scope=scope, config_fingerprint=config_fingerprint)

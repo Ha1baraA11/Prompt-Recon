@@ -20,7 +20,7 @@ from promptrecon.baseline import (
     write_baseline_entries,
 )
 from promptrecon.config import load_config
-from promptrecon.context import resolve_scan_context
+from promptrecon.context import baseline_owner_root, resolve_scan_context
 from promptrecon.core import (
     build_ignore_spec,
     fingerprint,
@@ -66,6 +66,112 @@ def test_v1_baseline_loads_and_writes_as_v2_with_relative_scope(tmp_path: Path):
     assert payload["scope"] == {"type": "worktree", "target": "sub"}
     assert str(tmp_path) not in path.read_text(encoding="utf-8")
     assert load_baseline(path).scope == BaselineScope("worktree", "sub")
+
+
+@pytest.mark.parametrize("legacy_version", [1, 2])
+def test_legacy_baseline_requires_update_before_prune(tmp_path: Path, legacy_version: int):
+    project = tmp_path / "project"
+    project.mkdir()
+    _write_test_secret(project / "sample.py")
+    path = project / ".promptrecon.baseline.json"
+    payload = {"version": legacy_version, "entries": ["a" * 64]}
+    if legacy_version == 2:
+        payload["scope"] = {"type": "worktree", "target": "."}
+    path.write_text(json.dumps(payload), encoding="utf-8", newline="\n")
+    assert _baseline_command("prune", project, path).returncode == 2
+    updated = _baseline_command("update", project, path)
+    assert updated.returncode == 0
+    assert "unverified=" in updated.stdout
+    upgraded = json.loads(path.read_text(encoding="utf-8"))
+    assert upgraded["version"] == 2
+    assert len(upgraded["config_fingerprint"]) == 64
+    assert "a" * 64 in upgraded["entries"]
+    assert _baseline_command("prune", project, path).returncode == 0
+
+
+@pytest.mark.parametrize("change", ["max_size", "oversize", "exclude", "disable", "custom_rule"])
+def test_config_or_unverified_changes_block_prune_but_update_preserves(tmp_path: Path, change: str):
+    project = tmp_path / "project"
+    project.mkdir()
+    _write_test_secret(project / "sample.py")
+    path = project / ".promptrecon.baseline.json"
+    assert _baseline_command("create", project, path).returncode == 0
+    original = json.loads(path.read_text(encoding="utf-8"))["entries"]
+    config = project / ".promptrecon.toml"
+    if change == "max_size":
+        config.write_text("[scan]\nmax_file_size = 20\n", encoding="utf-8", newline="\n")
+    elif change == "oversize":
+        (project / "large.txt").write_text("x" * (2 * 1024 * 1024 + 1), encoding="utf-8", newline="\n")
+    elif change == "exclude":
+        config.write_text(' [scan]\nexclude = ["sample.py"]\n', encoding="utf-8", newline="\n")
+    elif change == "disable":
+        config.write_text(' [scan]\ndisable_rules = ["generic_secret"]\n', encoding="utf-8", newline="\n")
+    else:
+        config.write_text('[[rule]]\nid = "custom"\ndescription = "custom"\npattern = "MARK-[A-Z]{4}"\n', encoding="utf-8", newline="\n")
+    before = path.read_bytes()
+    refused = _baseline_command("prune", project, path)
+    assert refused.returncode == 2
+    assert path.read_bytes() == before
+    audited = _baseline_command("audit", project, path)
+    assert "unverified=" in audited.stdout
+    updated = _baseline_command("update", project, path)
+    assert updated.returncode == 0
+    assert "unverified=" in updated.stdout
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    assert set(original) <= set(payload["entries"])
+    assert len(payload["config_fingerprint"]) == 64
+
+
+def test_large_binary_assets_do_not_mark_baseline_unverified(tmp_path: Path):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "asset.bin").write_bytes(b"\0" + b"x" * (2 * 1024 * 1024))
+    (project / ".venv").mkdir()
+    (project / ".venv" / "ignored.txt").write_text("x" * (2 * 1024 * 1024 + 1), encoding="utf-8")
+    path = project / ".promptrecon.baseline.json"
+    assert _baseline_command("create", project, path).returncode == 0
+    assert _baseline_command("prune", project, path).returncode == 0
+
+
+def test_config_fingerprint_redacts_inputs_and_normalizes_ignore_newlines(tmp_path: Path):
+    from promptrecon.cli import _config_fingerprint
+
+    project = tmp_path / "project"
+    project.mkdir()
+    config = project / ".promptrecon.toml"
+    config.write_text('exclude = ["private/path"]\n', encoding="utf-8")
+    lf = _config_fingerprint(load_config(config), project, {".promptignore": "private-pattern\n"})
+    crlf = _config_fingerprint(load_config(config), project, {".promptignore": "private-pattern\r\n"})
+    assert lf == crlf
+    path = project / ".promptrecon.baseline.json"
+    write_baseline_entries(path, [], scope=BaselineScope("worktree"), config_fingerprint=lf)
+    serialized = path.read_text(encoding="utf-8")
+    assert "private/path" not in serialized
+    assert "private-pattern" not in serialized
+    assert str(project) not in serialized
+    assert json.loads(serialized)["config_fingerprint"] == lf
+
+
+def test_baseline_owner_fallback_for_external_paths(tmp_path: Path):
+    nested = tmp_path / "not-created" / ".promptrecon.baseline.json"
+    assert baseline_owner_root(nested) == nested.parent
+    assert baseline_owner_root(tmp_path / "custom-baseline.json") is None
+
+
+@pytest.mark.parametrize("bad_fingerprint", ["A" * 64, "not-a-digest"])
+def test_baseline_rejects_invalid_top_level_config_fingerprint(tmp_path: Path, bad_fingerprint: str):
+    path = tmp_path / "baseline.json"
+    path.write_text(json.dumps({"version": 2, "entries": [], "config_fingerprint": bad_fingerprint}), encoding="utf-8")
+    with pytest.raises(ValueError, match="config fingerprint"):
+        load_baseline(path)
+
+
+def test_baseline_write_validates_fingerprint_and_v1_ignores_optional_field(tmp_path: Path):
+    path = tmp_path / "baseline.json"
+    with pytest.raises(ValueError, match="config fingerprint"):
+        write_baseline_entries(path, [], config_fingerprint="invalid")
+    path.write_text(json.dumps({"version": 1, "entries": [], "config_fingerprint": "invalid"}), encoding="utf-8")
+    assert load_baseline(path).config_fingerprint is None
 
 
 def test_scan_context_discovers_git_and_marker_roots(tmp_path: Path):

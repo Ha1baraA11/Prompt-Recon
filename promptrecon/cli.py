@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import shlex
@@ -43,6 +44,30 @@ def _rules(config, rules_dir: str | None) -> tuple[Rule, ...]:
     return tuple(rule for rule in rules if rule.id not in config.disabled_rules)
 
 
+def _config_fingerprint(config: Config, root: Path, ignore_texts: dict[str, str] | None = None) -> str:
+    if ignore_texts is None:
+        ignore_texts = {}
+        for name in (".gitignore", ".promptignore"):
+            path = root / name
+            if path.is_file():
+                ignore_texts[name] = path.read_text(encoding="utf-8", errors="replace")
+    from .rules.defaults import builtin_rules
+    def rule_data(rule: Rule) -> dict[str, object]:
+        return {"id": rule.id, "description": rule.description, "pattern": rule.pattern,
+                "severity": rule.severity.value, "confidence": rule.confidence, "secret_group": rule.secret_group}
+    builtin = sorted((rule_data(rule) for rule in builtin_rules()), key=lambda item: str(item["id"]))
+    normalized_ignores = {
+        name: hashlib.sha256(text.replace("\r\n", "\n").replace("\r", "\n").encode("utf-8")).hexdigest()
+        for name, text in sorted(ignore_texts.items())
+    }
+    value = {"max_file_size": config.max_file_size, "excludes": list(config.excludes),
+             "disabled_rules": sorted(config.disabled_rules),
+             "custom_rules": sorted((rule_data(rule) for rule in config.rules), key=lambda item: str(item["id"])),
+             "builtin_rules_digest": hashlib.sha256(json.dumps(builtin, sort_keys=True, separators=(",", ":")).encode()).hexdigest(),
+             "ignore_digests": normalized_ignores}
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
 def _scan_with_rules(args: argparse.Namespace, *, use_baseline: bool = True) -> tuple[ScanResult, tuple[Rule, ...]]:
     target = Path(getattr(args, "directory", None) or getattr(args, "path", None) or ".")
     context = getattr(args, "_scan_context", None)
@@ -66,6 +91,8 @@ def _scan_with_rules(args: argparse.Namespace, *, use_baseline: bool = True) -> 
     options = ScanOptions(root=context.target, max_file_size=config.max_file_size, source=context.source, project_root=context.project_root)
     rules = _rules(config, args.rules_dir)
     ignore_texts = staged_ignore_file_texts(context.project_root) if args.staged else None
+    args._scan_config = config
+    args._scan_ignore_texts = ignore_texts
     ignore_spec = build_ignore_spec(
         context.project_root,
         list(config.excludes),
@@ -370,17 +397,6 @@ def cmd_baseline(args: argparse.Namespace) -> int:
     current_scope = BaselineScope(context.source, context.relative_target, context.ref)
     partial_scope = not context.is_full_scope
     scope_label = context.scope_label
-    if args.action in ("update", "audit", "prune", "diff"):
-        existing = load_baseline(baseline_path, require_exists=args.action in ("audit", "prune", "diff"))
-    else:
-        existing = None
-    scope_mismatch = existing is not None and existing.scope is not None and existing.scope != current_scope
-    if args.action == "prune" and (partial_scope or scope_mismatch):
-        reason = f"partial scan scope ({scope_label})" if partial_scope else "baseline scope mismatch"
-        raise ValueError(
-            f"baseline prune is not allowed with a {reason}; "
-            "run against the full target directory instead"
-        )
     if args.action in ("prune", "update", "create"):
         owner = baseline_owner_root(baseline_path)
         if owner is not None and owner != context.project_root:
@@ -388,30 +404,53 @@ def cmd_baseline(args: argparse.Namespace) -> int:
                 f"baseline {args.action} is not allowed across different projects: "
                 f"baseline belongs to {owner}, target project is {context.project_root}"
             )
-
+    if args.action in ("update", "audit", "prune", "diff"):
+        existing = load_baseline(baseline_path, require_exists=args.action in ("audit", "prune", "diff"))
+    else:
+        existing = None
+    scope_mismatch = existing is not None and existing.scope is not None and (existing.scope.type, existing.scope.target, existing.scope.ref) != (current_scope.type, current_scope.target, current_scope.ref)
+    if args.action == "prune" and (partial_scope or scope_mismatch):
+        reason = f"partial scan scope ({scope_label})" if partial_scope else "baseline scope mismatch"
+        raise ValueError(
+            f"baseline prune is not allowed with a {reason}; "
+            "run against the full target directory instead"
+        )
     result = _scan(args, use_baseline=False)
     if result.errors:
         for error in result.errors:
             print(f"Prompt-Recon error: {error}", file=sys.stderr)
         return 2
 
+    config = getattr(args, "_scan_config", None) or load_config(context.config_path)
+    staged_texts = getattr(args, "_scan_ignore_texts", None)
+    current_scope = BaselineScope(context.source, context.relative_target, context.ref)
+    config_fingerprint = _config_fingerprint(config, context.project_root, staged_texts)
+    config_mismatch = existing is not None and existing.config_fingerprint is not None and existing.config_fingerprint != config_fingerprint
+    missing_config = existing is not None and existing.config_fingerprint is None
+    conservative = config_mismatch or missing_config or result.unverified_files > 0
     if args.action == "create":
-        write_baseline(baseline_path, result.findings, force=args.force, scope=current_scope)
+        write_baseline(baseline_path, result.findings, force=args.force, scope=current_scope, config_fingerprint=config_fingerprint)
         print(f"Wrote {len({finding.fingerprint for finding in result.findings})} fingerprint(s) to {baseline_path}.")
         return 0
 
     assert existing is not None
+    if args.action == "prune" and (config_mismatch or result.unverified_files > 0 or missing_config):
+        why = "baseline has no config_fingerprint; run baseline update first" if missing_config else "configuration changed or files could not be verified"
+        raise ValueError(f"baseline prune is not allowed: {why}")
     diff = compare_baseline(existing, result.findings)
     if args.action == "update":
         partial_update = partial_scope or scope_mismatch
-        entries = (existing.entries | diff.added) if partial_update else (diff.active | diff.added)
+        preserve = partial_update or conservative
+        entries = (existing.entries | diff.added) if preserve else (diff.active | diff.added)
         saved_scope = existing.scope if partial_update and existing.scope is not None else current_scope
-        write_baseline_entries(baseline_path, entries, force=True, scope=saved_scope)
-        if partial_update:
+        saved_config_fingerprint = existing.config_fingerprint if partial_update else config_fingerprint
+        write_baseline_entries(baseline_path, entries, force=True, scope=saved_scope, config_fingerprint=saved_config_fingerprint)
+        if preserve:
+            preserved_label = "out_of_scope_preserved" if partial_update else "unverified"
             print(
                 f"Updated baseline ({scope_label} scope): wrote {len(entries)} fingerprint(s); "
                 f"retained={len(existing.entries)}, added={len(diff.added)}, "
-                f"out_of_scope_preserved={len(diff.stale)}."
+                f"{preserved_label}={len(diff.stale)}."
             )
         else:
             print(
@@ -421,7 +460,7 @@ def cmd_baseline(args: argparse.Namespace) -> int:
             )
         return 0
     if args.action == "prune":
-        write_baseline_entries(baseline_path, diff.active, force=True, scope=current_scope)
+        write_baseline_entries(baseline_path, diff.active, force=True, scope=current_scope, config_fingerprint=config_fingerprint)
         print(
             f"Pruned {len(diff.stale)} stale fingerprint(s); "
             f"active/remaining={len(diff.active)}; "
@@ -434,6 +473,8 @@ def cmd_baseline(args: argparse.Namespace) -> int:
                 f"Baseline contains {len(existing.entries)} fingerprint(s); "
                 f"active={len(diff.active)}, out_of_scope={len(diff.stale)}, new={len(diff.added)}."
             )
+        elif conservative:
+            print(f"Baseline contains {len(existing.entries)} fingerprint(s); active={len(diff.active)}, unverified={len(diff.stale)}, new={len(diff.added)} (conservative inference).")
         else:
             print(
                 f"Baseline contains {len(existing.entries)} fingerprint(s); "

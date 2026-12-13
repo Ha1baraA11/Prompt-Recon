@@ -478,6 +478,7 @@ def scan_staged(
             continue
         if object_size > options.max_file_size:
             result.skipped_files += 1
+            result.unverified_files += 1
             continue
         eligible_specs.append(specs[index])
         eligible_paths.append(path)
@@ -576,9 +577,9 @@ def scan_history(
         except ValueError:
             continue
         if object_size > options.max_file_size:
-            result.skipped_files += len(non_ignored_paths.get(object_id, ())) + len(
-                ignored_paths.get(object_id, ())
-            )
+            count = len(non_ignored_paths.get(object_id, ()))
+            result.skipped_files += count + len(ignored_paths.get(object_id, ()))
+            result.unverified_files += count
             continue
         if object_id in all_object_ids:
             eligible_oids.append(object_id)
@@ -592,6 +593,8 @@ def scan_history(
             return
         if not is_scannable_bytes(raw, options.max_file_size):
             result.skipped_files += len(known_non_ignored or known_ignored)
+            if len(raw) > options.max_file_size:
+                result.unverified_files += len(known_non_ignored)
             return
         matches = match_content(raw, rules)
         if not matches:

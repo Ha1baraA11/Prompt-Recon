@@ -84,6 +84,7 @@ class ScanResult:
     suppressed_findings: int = 0
     errors: list[str] = field(default_factory=list)
     scanned_paths: list[str] = field(default_factory=list)
+    unverified_files: int = 0
 
 
 @dataclass(frozen=True)
