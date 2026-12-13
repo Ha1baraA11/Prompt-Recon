@@ -6,6 +6,7 @@ import csv
 import io
 import json
 import os
+import re
 import sys
 import tempfile
 from collections.abc import Iterable
@@ -56,11 +57,137 @@ def _is_within_root(destination: Path, root: Path) -> bool:
         return False
 
 
-def is_promptrecon_report(path: Path) -> bool:
-    """Recognize an existing report using its format-specific signature."""
+def _is_hex_sha256(value: object) -> bool:
+    return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+
+
+def _is_valid_severity(value: object) -> bool:
+    return value in {"low", "medium", "high", "critical"}
+
+
+def _is_redacted(value: object) -> bool:
+    return isinstance(value, str) and value.startswith("[REDACTED ") and value.endswith("]")
+
+
+def _valid_json_report(payload: object) -> bool:
+    if not isinstance(payload, dict) or set(payload) != {"version", "summary", "errors", "findings"}:
+        return False
+    summary = payload["summary"]
+    if not isinstance(payload["version"], str) or not payload["version"]:
+        return False
+    if not isinstance(payload["errors"], list) or not all(isinstance(error, str) for error in payload["errors"]):
+        return False
+    summary_keys = {"total", "scanned_files", "suppressed_findings", "skipped_files", "errors"}
+    if not isinstance(summary, dict) or set(summary) != summary_keys:
+        return False
+    if not all(isinstance(value, int) and not isinstance(value, bool) for value in summary.values()):
+        return False
+    findings = payload["findings"]
+    if not isinstance(findings, list):
+        return False
+    return all(
+        isinstance(item, dict)
+        and set(item) == set(CSV_FIELDNAMES)
+        and _is_valid_severity(item["severity"])
+        and isinstance(item["line"], int)
+        and not isinstance(item["line"], bool)
+        and _is_hex_sha256(item["fingerprint"])
+        and _is_redacted(item["redacted"])
+        for item in findings
+    )
+
+
+def _valid_sarif_report(payload: object) -> bool:
+    if not isinstance(payload, dict) or payload.get("version") != "2.1.0":
+        return False
+    if payload.get("$schema") != "https://json.schemastore.org/sarif-2.1.0.json":
+        return False
+    runs = payload.get("runs")
+    if not isinstance(runs, list) or not runs or not isinstance(runs[0], dict):
+        return False
+    tool = runs[0].get("tool")
+    driver = tool.get("driver") if isinstance(tool, dict) else None
+    return (
+        isinstance(driver, dict)
+        and driver.get("name") == "Prompt-Recon"
+        and driver.get("informationUri") == "https://github.com/Ha1baraA11/Prompt-Recon"
+        and isinstance(runs[0].get("results"), list)
+    )
+
+
+def _valid_markdown_report(text: str) -> bool:
+    lines = text.splitlines()
+    summary_patterns = (
+        r"^\*\*Total findings:\*\* \d+$",
+        r"^\*\*Scanned files:\*\* \d+$",
+        r"^\*\*Suppressed findings:\*\* \d+$",
+        r"^\*\*Skipped files:\*\* \d+$",
+        r"^\*\*Errors:\*\* \d+$",
+    )
+    if len(lines) < 10 or lines[0] != "# Prompt-Recon Scan Report" or lines[1] != "":
+        return False
+    if not all(re.fullmatch(pattern, lines[index]) for index, pattern in enumerate(summary_patterns, start=2)):
+        return False
+    if lines[7] != "" or lines[8] != "| Severity | Rule | File | Line | Value |":
+        return False
+    if lines[9] != "| :--- | :--- | :--- | ---: | :--- |":
+        return False
+    index = 10
+    while index < len(lines) and lines[index].startswith("| ") and lines[index].endswith(" |"):
+        severity = lines[index][2:].split(" | ", 1)[0]
+        if not _is_valid_severity(severity) or "[REDACTED " not in lines[index]:
+            return False
+        index += 1
+    if index == len(lines):
+        return True
+    if lines[index:index + 3] != ["", "## Errors", ""] or index + 3 >= len(lines):
+        return False
+    return all(line.startswith("- ") for line in lines[index + 3:])
+
+
+def _valid_csv_report(text: str) -> bool:
+    try:
+        rows = list(csv.reader(io.StringIO(text)))
+    except csv.Error:
+        return False
+    return bool(rows) and rows[0] == list(CSV_FIELDNAMES) and all(
+        len(row) == len(CSV_FIELDNAMES)
+        and _is_valid_severity(row[0])
+        and row[3].isdigit()
+        and _is_redacted(row[5])
+        and _is_hex_sha256(row[6])
+        for row in rows[1:]
+    )
+
+
+def _valid_jsonl_report(text: str) -> bool:
+    required = {"rule_id", "path", "line", "severity", "confidence", "redacted", "fingerprint", "source", "commit", "file", "rule_name"}
+    nonempty_lines = [line for line in text.splitlines() if line.strip()]
+    if not nonempty_lines:
+        return False
+    try:
+        for line in nonempty_lines:
+            row = json.loads(line)
+            if (
+                not isinstance(row, dict)
+                or set(row) != required
+                or not _is_valid_severity(row["severity"])
+                or not isinstance(row["line"], int)
+                or isinstance(row["line"], bool)
+                or not _is_redacted(row["redacted"])
+                or not _is_hex_sha256(row["fingerprint"])
+            ):
+                return False
+    except (json.JSONDecodeError, TypeError):
+        return False
+    return True
+
+
+def is_promptrecon_report(path: Path, *, expected_format: str | None = None) -> bool:
+    """Recognize a structurally valid Prompt-Recon report."""
     try:
         maximum_size = 64 * 1024 * 1024
-        if not path.is_file() or path.stat().st_size > maximum_size:
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > maximum_size:
             return False
         with path.open("rb") as handle:
             raw = handle.read(maximum_size + 1)
@@ -70,48 +197,36 @@ def is_promptrecon_report(path: Path) -> bool:
     except (OSError, UnicodeDecodeError):
         return False
 
-    if text.startswith("# Prompt-Recon Scan Report\n") or text.startswith("# Prompt-Recon Scan Report\r\n"):
-        return True
-    first_line = text.splitlines()[0] if text else ""
-    if first_line == ",".join(CSV_FIELDNAMES):
-        return True
-    try:
-        payload = json.loads(text)
-    except json.JSONDecodeError:
-        payload = None
-    if isinstance(payload, dict):
-        summary = payload.get("summary")
-        if (
-            {"version", "summary", "errors", "findings"}.issubset(payload)
-            and isinstance(summary, dict)
-            and "scanned_files" in summary
-            and isinstance(payload.get("findings"), list)
-        ):
-            return True
-        runs = payload.get("runs")
-        if (
-            payload.get("version") == "2.1.0"
-            and isinstance(runs, list)
-            and runs
-            and isinstance(runs[0], dict)
-            and isinstance(runs[0].get("tool"), dict)
-            and isinstance(runs[0]["tool"].get("driver"), dict)
-            and runs[0]["tool"]["driver"].get("name") == "Prompt-Recon"
-        ):
-            return True
+    if not raw:
+        if expected_format != "jsonl" or path.suffix.lower() not in {".jsonl", ".ndjson"}:
+            return False
+        try:
+            return path.stat().st_nlink == 1
+        except OSError:
+            return False
 
-    required = {"rule_id", "rule_name", "file", "path", "redacted", "fingerprint"}
-    nonempty_lines = [line for line in text.splitlines() if line.strip()]
-    if not nonempty_lines:
-        return False
-    try:
-        for line in nonempty_lines:
-            row = json.loads(line)
-            if not isinstance(row, dict) or not required.issubset(row):
-                return False
-    except json.JSONDecodeError:
-        return False
-    return True
+    validators = {
+        "json": lambda: _valid_json_report(json.loads(text)),
+        "jsonl": lambda: _valid_jsonl_report(text),
+        "csv": lambda: _valid_csv_report(text),
+        "markdown": lambda: _valid_markdown_report(text),
+        "sarif": lambda: _valid_sarif_report(json.loads(text)),
+    }
+    if expected_format is not None:
+        validator = validators.get(expected_format)
+        if validator is None:
+            return False
+        try:
+            return validator()
+        except (json.JSONDecodeError, TypeError):
+            return False
+    for validator in validators.values():
+        try:
+            if validator():
+                return True
+        except (json.JSONDecodeError, TypeError):
+            continue
+    return False
 
 
 def format_json(result: ScanResult) -> str:
@@ -351,7 +466,7 @@ def render_report(
                 )
                 for candidate in protected_paths
             )
-            if alias_of_protected_path or not is_promptrecon_report(destination):
+            if alias_of_protected_path or not is_promptrecon_report(destination, expected_format=fmt):
                 raise ValueError(f"refusing to overwrite protected input/state file: {destination}")
 
         destination.parent.mkdir(parents=True, exist_ok=True)

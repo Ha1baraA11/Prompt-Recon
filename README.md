@@ -32,6 +32,7 @@ Prompt-Recon is an offline-first secret scanner for source code and AI-assisted 
 
 - Scans worktrees, individual files, staged content, and reachable local Git history without checking out old revisions.
 - Uses one project context for stable project-relative paths and fingerprints across worktree, subdirectory, single-file, staged, and history scans.
+- Resolves default config and baseline files from that project context, scopes staged and history targets consistently, and prevents pruning a baseline from another project.
 - Includes 34 offline built-in rules. Run `promptrecon rules list` for their IDs and descriptions.
 - Supports `.gitignore`, `.promptignore`, TOML configuration, custom data-only rules, inline allow markers, and fingerprint-only baselines.
 - Writes console, JSON, JSONL, CSV, Markdown, and SARIF 2.1.0 reports with redacted match values.
@@ -85,7 +86,7 @@ The supported `--format` values are `console`, `json`, `jsonl`, `csv`, `markdown
 
 ## Report Output
 
-File reports are written atomically. Prompt-Recon refuses to overwrite scan inputs, configuration or baseline files, and paths inside `.git/`. It also protects existing files inside the scanned project from `--output`; an existing Prompt-Recon report can be updated idempotently. New report paths outside protected inputs are allowed.
+File reports are written atomically. Prompt-Recon refuses to overwrite scan inputs, configuration or baseline files, and paths inside `.git/`. It also protects existing files inside the scanned project from `--output`; an existing report can be updated only when its structure matches the requested format. Zero-hit JSONL reports are supported for repeated scans. New report paths outside protected inputs are allowed.
 
 ### Exit codes
 

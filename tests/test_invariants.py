@@ -56,7 +56,7 @@ def _run(path: Path, *args: str, env: dict[str, str] | None = None) -> subproces
 
 
 def _finding(path: str, secret: str) -> Finding:
-    return Finding("generic-credential", path, 1, Severity.HIGH, 1.0, "[REDACTED]", fingerprint("generic-credential", path, secret))
+    return Finding("generic-credential", path, 1, Severity.HIGH, 1.0, "[REDACTED value]", fingerprint("generic-credential", path, secret))
 
 
 @pytest.mark.parametrize("fmt", ["console", "json", "jsonl", "csv", "markdown", "sarif"])
@@ -321,3 +321,32 @@ def test_report_output_is_idempotent_but_protects_project_files(tmp_path: Path, 
         protected_roots=(project,),
         protected_paths=(legacy,),
     )
+
+
+@pytest.mark.parametrize(
+    ("fmt", "suffix"),
+    [("json", ".json"), ("jsonl", ".jsonl"), ("csv", ".csv"), ("markdown", ".md"), ("sarif", ".sarif")],
+)
+@pytest.mark.parametrize("finding_count", [0, 1, 2])
+def test_cli_report_idempotency_matrix(tmp_path: Path, fmt: str, suffix: str, finding_count: int) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / ".promptrecon.toml").write_text(
+        '[[rule]]\nid = "canary_rule"\ndescription = "test canary"\n'
+        'pattern = "CANARY-[0-9]{8}"\nseverity = "high"\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    for index in range(finding_count):
+        (project / f"sample-{index}.py").write_text(
+            f'value = "CANARY-{index:08d}"\n', encoding="utf-8", newline="\n"
+        )
+    output = project / f"report{suffix}"
+
+    first = _run(project, "scan", ".", "--format", fmt, "--output", str(output))
+    second = _run(project, "scan", ".", "--format", fmt, "--output", str(output))
+
+    expected = 1 if finding_count else 0
+    assert first.returncode == expected, first.stderr
+    assert second.returncode == expected, second.stderr
+    assert output.is_file()

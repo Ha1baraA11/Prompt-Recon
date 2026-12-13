@@ -439,6 +439,71 @@ def test_cli_updates_existing_report_inside_scanned_directory(tmp_path: Path):
     assert len(second_payload["runs"][0]["results"]) == 2
 
 
+def test_cli_zero_hit_jsonl_report_lifecycle(tmp_path: Path):
+    target, raw_value = _configured_scan_target(tmp_path)
+    source = target / "sample.py"
+    source.unlink()
+    report_path = target / "results.jsonl"
+
+    codes = [_cli(str(target), "--format", "jsonl", "--output", str(report_path)).returncode for _ in range(2)]
+    source.write_text(f'value = "{raw_value}"\n', encoding="utf-8", newline="\n")
+    codes.append(_cli(str(target), "--format", "jsonl", "--output", str(report_path)).returncode)
+    source.unlink()
+    codes.extend(_cli(str(target), "--format", "jsonl", "--output", str(report_path)).returncode for _ in range(2))
+
+    assert codes == [0, 0, 1, 0, 0]
+    assert report_path.read_bytes() == b""
+
+
+@pytest.mark.parametrize("filename", ["__init__.py", "empty.py", "empty.txt", "empty.json"])
+def test_cli_refuses_empty_non_jsonl_files_as_jsonl_output(tmp_path: Path, filename: str):
+    target, _ = _configured_scan_target(tmp_path)
+    output = target / filename
+    output.write_bytes(b"")
+
+    result = _cli(str(target), "--format", "jsonl", "--output", str(output))
+
+    assert result.returncode == 2
+    assert "refusing to overwrite protected input/state file" in result.stderr
+    assert output.read_bytes() == b""
+
+
+@pytest.mark.parametrize("fmt", ["json", "markdown"])
+def test_cli_refuses_handwritten_promptrecon_markdown_note(tmp_path: Path, fmt: str):
+    target, _ = _configured_scan_target(tmp_path)
+    note = target / "notes.md"
+    note.write_text("# Prompt-Recon Scan Report\nmy notes here\n", encoding="utf-8", newline="\n")
+    before = note.read_bytes()
+
+    result = _cli(str(target), "--format", fmt, "--output", str(note))
+
+    assert result.returncode == 2
+    assert "refusing to overwrite protected input/state file" in result.stderr
+    assert note.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    ("existing_format", "suffix", "finding"),
+    [("markdown", ".md", True), ("csv", ".csv", True), ("jsonl", ".jsonl", False), ("jsonl", ".jsonl", True)],
+)
+def test_cli_json_refuses_other_format_report_inside_project(
+    tmp_path: Path, existing_format: str, suffix: str, finding: bool
+):
+    target, raw_value = _configured_scan_target(tmp_path)
+    if not finding:
+        (target / "sample.py").unlink()
+    report_path = target / f"report{suffix}"
+    original_result = _cli(str(target), "--format", existing_format, "--output", str(report_path))
+    assert original_result.returncode == (1 if finding else 0)
+    before = report_path.read_bytes()
+
+    result = _cli(str(target), "--format", "json", "--output", str(report_path))
+
+    assert result.returncode == 2
+    assert "refusing to overwrite protected input/state file" in result.stderr
+    assert report_path.read_bytes() == before
+
+
 def test_cli_refuses_arbitrary_existing_file_inside_scanned_directory(tmp_path: Path):
     target, _ = _configured_scan_target(tmp_path)
     report_path = target / "results.sarif"
