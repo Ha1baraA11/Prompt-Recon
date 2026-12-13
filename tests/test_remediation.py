@@ -1,4 +1,5 @@
 import ast
+import hashlib
 import os
 import stat
 import subprocess
@@ -99,6 +100,54 @@ def test_existing_top_level_os_import_is_not_duplicated(tmp_path: Path):
     assert preview.patched_text.count("import os") == 1
 
 
+def test_late_module_import_is_moved_before_assignment_and_executes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    path = tmp_path / "settings.py"
+    path.write_text('token = "fixture"\nimport os\n', encoding="utf-8", newline="\n")
+
+    preview = plan_python_patch(path, line=1)
+
+    assert preview.added_import
+    assert preview.import_line == 1
+    assert preview.patched_text.startswith('import os\ntoken = os.environ["SECURE_PROMPT_KEY"]\n')
+    monkeypatch.setenv("SECURE_PROMPT_KEY", "from-environment")
+    namespace: dict[str, object] = {}
+    exec(compile(preview.patched_text, str(path), "exec"), namespace)
+    assert namespace["token"] == "from-environment"
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        'def load(os):\n    token = "fixture"\n',
+        'def load():\n    os = 1\n    token = "fixture"\n',
+        'os = 1\ntoken = "fixture"\n',
+        'def load():\n    values = [os for os in ()]\n    token = "fixture"\n',
+        'def load():\n    import other as os\n    token = "fixture"\n',
+        'def load():\n    del os\n    token = "fixture"\n',
+    ],
+)
+def test_shadowed_os_is_rejected_without_changing_file(tmp_path: Path, source: str):
+    path = tmp_path / "settings.py"
+    path.write_text(source, encoding="utf-8", newline="\n")
+    original = path.read_bytes()
+
+    with pytest.raises(ValueError, match="os"):
+        plan_python_patch(path, line=source.splitlines().index(next(line for line in source.splitlines() if "token =" in line)) + 1)
+
+    assert path.read_bytes() == original
+
+
+def test_conditional_import_does_not_satisfy_module_import_requirement(tmp_path: Path):
+    path = tmp_path / "settings.py"
+    path.write_text('if flag:\n    import os\ntoken = "fixture"\n', encoding="utf-8", newline="\n")
+
+    preview = plan_python_patch(path, line=3)
+
+    assert preview.added_import
+    assert preview.import_line == 1
+    assert preview.patched_text.startswith("import os\nif flag:\n")
+
+
 def test_from_os_import_does_not_bind_os_name(tmp_path: Path):
     path = tmp_path / "settings.py"
     path.write_text('from os import environ\ntoken = "fixture"\n', encoding="utf-8", newline="\n")  # promptrecon: allow
@@ -146,6 +195,23 @@ def test_utf8_byte_offsets_preserve_non_ascii_target_and_comment(tmp_path: Path)
 
     assert preview.replacement_line == 'π = os.environ["SECURE_PROMPT_KEY"]  # keep 雪'
     assert preview.patched_text == 'import os\nπ = os.environ["SECURE_PROMPT_KEY"]  # keep 雪\n'
+    assert '+π = os.environ["SECURE_PROMPT_KEY"]' in preview.diff_preview
+    assert "keep 雪" not in preview.diff_preview
+
+
+def test_preview_hides_trailing_comment_and_apply_preserves_it(tmp_path: Path):
+    path = tmp_path / "settings.py"
+    source = 'token = "fixture"  # alt = "second-private-val"\n'
+    path.write_text(source, encoding="utf-8", newline="\n")
+
+    preview = plan_python_patch(path, line=1)
+
+    assert "second-private-val" not in preview.diff_preview
+    assert "alt =" not in preview.diff_preview
+    assert "+token = os.environ[" in preview.diff_preview
+    assert preview.replacement_line.endswith('# alt = "second-private-val"')
+    apply_python_patch(preview)
+    assert path.read_text(encoding="utf-8") == 'import os\ntoken = os.environ["SECURE_PROMPT_KEY"]  # alt = "second-private-val"\n'
 
 
 @pytest.mark.parametrize(
@@ -236,6 +302,19 @@ def test_apply_revalidates_preview_before_touching_file(tmp_path: Path):
         apply_python_patch(forged_preview)
 
     assert path.read_bytes() == original_bytes
+
+
+def test_preview_records_source_digest_and_refuses_concurrent_edit(tmp_path: Path):
+    path = tmp_path / "settings.py"
+    original = b'token = "fixture"\n'
+    path.write_bytes(original)
+    preview = plan_python_patch(path, line=1)
+    assert preview.source_sha256 == hashlib.sha256(original).hexdigest()
+
+    path.write_bytes(original + b"# user edit\n")
+    with pytest.raises(ValueError, match="file changed since patch preview"):
+        apply_python_patch(preview)
+    assert path.read_bytes() == original + b"# user edit\n"
 
 
 def test_apply_cleans_temporary_file_when_replace_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

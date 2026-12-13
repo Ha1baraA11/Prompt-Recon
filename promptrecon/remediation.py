@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import os
 import re
 import tempfile
@@ -22,6 +23,7 @@ class PatchPreview:
     replacement_line: str
     patched_text: str
     diff_preview: str
+    source_sha256: str
 
 
 _ENV_VAR_RE = re.compile(r"^[A-Z_][A-Z0-9_]*$")
@@ -45,13 +47,107 @@ def _validate_patched_text(text: str, filename: str) -> None:
         raise ValueError(f"patched Python source is invalid: {message}") from exc
 
 
-def _has_module_os_import(tree: ast.Module) -> bool:
-    for node in tree.body:
-        if not isinstance(node, ast.Import):
-            continue
-        if any(alias.name == "os" and (alias.asname is None or alias.asname == "os") for alias in node.names):
-            return True
+def _binds_os(node: ast.AST) -> bool:
+    if isinstance(node, ast.Name):
+        return node.id == "os" and isinstance(node.ctx, (ast.Store, ast.Del))
+    if isinstance(node, ast.ExceptHandler):
+        return node.name == "os"
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        return node.name == "os"
+    if isinstance(node, ast.MatchAs):
+        return node.name == "os"
+    if isinstance(node, ast.Import):
+        return any(
+            (alias.asname == "os")
+            or (alias.asname is None and alias.name == "os")
+            for alias in node.names
+        )
+    if isinstance(node, ast.ImportFrom):
+        return any(alias.asname == "os" or (alias.asname is None and alias.name == "os") for alias in node.names)
     return False
+
+
+def _scope_binds_os(scope: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef) -> bool:
+    """Inspect one scope without attributing nested function/class bodies to it."""
+    def visit(node: ast.AST) -> bool:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            return _binds_os(node)
+        if isinstance(node, ast.Lambda):
+            return False
+        if _binds_os(node):
+            return True
+        return any(visit(child) for child in ast.iter_child_nodes(node))
+
+    return any(visit(statement) for statement in scope.body)
+
+
+def _module_binds_os(tree: ast.Module, *, before_line: int | None) -> bool:
+    """Find module bindings, including bindings nested in module control flow."""
+    def visit(node: ast.AST) -> bool:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            return _binds_os(node)
+        if isinstance(node, ast.Lambda):
+            return False
+        if before_line is not None and (getattr(node, "lineno", before_line + 1) > before_line):
+            return False
+        # A conditional import is not a guaranteed import, but it still only
+        # binds the imported module name and is not an unsafe reassignment.
+        if isinstance(node, ast.Import) and any(alias.asname is None and alias.name == "os" for alias in node.names):
+            return False
+        if _binds_os(node):
+            return True
+        return any(visit(child) for child in ast.iter_child_nodes(node))
+
+    return any(visit(statement) for statement in tree.body)
+
+
+def _module_os_import_before(tree: ast.Module, line_number: int) -> bool:
+    return any(
+        isinstance(node, ast.Import)
+        and (node.end_lineno or node.lineno) < line_number
+        and any(alias.name == "os" and alias.asname in (None, "os") for alias in node.names)
+        for node in tree.body
+    )
+
+
+def _ancestor_chain(tree: ast.AST, target: ast.AST) -> list[ast.AST]:
+    parents: dict[ast.AST, ast.AST] = {}
+    for parent_node in ast.walk(tree):
+        for child in ast.iter_child_nodes(parent_node):
+            parents[child] = parent_node
+    chain = [target]
+    while chain[-1] is not tree:
+        parent_lookup = parents.get(chain[-1])
+        if parent_lookup is None:
+            raise ValueError("cannot safely determine assignment scope")
+        chain.append(parent_lookup)
+    return list(reversed(chain))
+
+
+def _validate_os_scope(tree: ast.Module, assignment: ast.Assign | ast.AnnAssign, line_number: int) -> bool:
+    chain = _ancestor_chain(tree, assignment)
+    scopes = [node for node in chain if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
+    for scope in scopes:
+        if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            args = scope.args
+            parameters = [*args.posonlyargs, *args.args, *args.kwonlyargs]
+            if args.vararg is not None:
+                parameters.append(args.vararg)
+            if args.kwarg is not None:
+                parameters.append(args.kwarg)
+            if any(parameter.arg == "os" for parameter in parameters):
+                raise ValueError("cannot safely patch because 'os' is shadowed in enclosing scope")
+        if _scope_binds_os(scope):
+            raise ValueError("cannot safely patch because 'os' is bound or deleted in enclosing scope")
+
+    in_function = any(isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) for node in scopes)
+    if _module_binds_os(tree, before_line=None if in_function else line_number):
+        raise ValueError("cannot safely patch because module-level 'os' is rebound or shadowed")
+    return _module_os_import_before(tree, line_number) if not in_function else any(
+        isinstance(node, ast.Import)
+        and any(alias.name == "os" and alias.asname in (None, "os") for alias in node.names)
+        for node in tree.body
+    )
 
 
 def _module_import_index(tree: ast.Module, lines: list[str]) -> int:
@@ -165,6 +261,7 @@ def plan_python_patch(
         raise ValueError("line must contain exactly one single-line string assignment")
 
     assignment = candidates[0]
+    has_module_import = _validate_os_scope(tree, assignment, line_number)
     assert isinstance(assignment.value, ast.Constant)
     secret_value = assignment.value.value
     assert isinstance(secret_value, str)
@@ -175,14 +272,17 @@ def plan_python_patch(
     replacement = f'os.environ["{env_var}"]'.encode()
     patched_line = (source_line_bytes[:value_start] + replacement + source_line_bytes[value_end:]).decode("utf-8")
     replacement_line = patched_line.rstrip("\r\n")
+    preview_line = (source_line_bytes[:value_start] + replacement).decode("utf-8").rstrip("\r\n")
 
     patched_lines = list(lines)
     patched_lines[line_number - 1] = patched_line
     newline = "\r\n" if "\r\n" in text else "\n"
-    added_import = not _has_module_os_import(tree)
+    added_import = not has_module_import
     import_line: int | None = None
     if added_import:
         import_index = _module_import_index(tree, lines)
+        if import_index >= line_number:
+            raise ValueError("cannot safely insert 'import os' before the patched assignment")
         if import_index == len(patched_lines) and patched_lines and not patched_lines[-1].endswith(("\n", "\r")):
             patched_lines[-1] += newline
         patched_lines.insert(import_index, f"import os{newline}")
@@ -195,7 +295,7 @@ def plan_python_patch(
     if added_import:
         assert import_line is not None
         diff_lines.extend((f"@@ line {import_line} @@", "+import os"))
-    diff_lines.extend((f"@@ line {line_number} @@", "-<redacted assignment>", f"+{replacement_line}"))
+    diff_lines.extend((f"@@ line {line_number} @@", "-<redacted assignment>", f"+{preview_line}"))
     diff_preview = _redact_diff("\n".join(diff_lines), secret_value)
 
     return PatchPreview(
@@ -207,11 +307,15 @@ def plan_python_patch(
         replacement_line=replacement_line,
         patched_text=patched_text,
         diff_preview=diff_preview,
+        source_sha256=hashlib.sha256(raw_text).hexdigest(),
     )
 
 
 def apply_python_patch(preview: PatchPreview) -> None:
     """Atomically write a previously reviewed patch, preserving file mode."""
+    current_bytes = preview.path.read_bytes()
+    if hashlib.sha256(current_bytes).hexdigest() != preview.source_sha256:
+        raise ValueError(f"file changed since patch preview was generated: {preview.path}")
     _validate_patched_text(preview.patched_text, str(preview.path))
     existing_mode = preview.path.stat().st_mode
     temporary_path: Path | None = None
