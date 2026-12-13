@@ -87,6 +87,7 @@ jobs:
 
   publish:
     needs: build
+    if: vars.ENABLE_PYPI_PUBLISH == 'true'
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
