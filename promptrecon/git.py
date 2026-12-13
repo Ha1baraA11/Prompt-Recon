@@ -19,15 +19,44 @@ class GitError(RuntimeError):
     pass
 
 
+def _resolve_target_scope(repo: Path, options: ScanOptions) -> tuple[str | None, bool]:
+    resolved_repo = repo.resolve()
+    resolved_target = options.root.resolve()
+    if resolved_target == resolved_repo:
+        return None, False
+    try:
+        rel = resolved_target.relative_to(resolved_repo).as_posix()
+    except ValueError as exc:
+        raise ValueError(f"scan target is outside Git repository: {options.root}") from exc
+    return rel, resolved_target.is_file()
+
+
+def _path_in_scope(path: str, target_rel: str | None, target_is_file: bool) -> bool:
+    if target_rel is None:
+        return True
+    if target_is_file:
+        return path == target_rel
+    return path == target_rel or path.startswith(f"{target_rel}/")
+
+
 def _git(root: Path, *args: str) -> bytes:
-    result = subprocess.run(["git", "-c", "core.fsmonitor=false", *args], cwd=root, capture_output=True)
+    result = subprocess.run(
+        ["git", "-c", "core.fsmonitor=false", "-c", "core.quotepath=false", *args],
+        cwd=root,
+        capture_output=True,
+    )
     if result.returncode:
         raise GitError(result.stderr.decode("utf-8", errors="replace").strip() or "git command failed")
     return result.stdout
 
 
 def _git_with_input(root: Path, input_data: bytes, *args: str) -> bytes:
-    result = subprocess.run(["git", "-c", "core.fsmonitor=false", *args], cwd=root, input=input_data, capture_output=True)
+    result = subprocess.run(
+        ["git", "-c", "core.fsmonitor=false", "-c", "core.quotepath=false", *args],
+        cwd=root,
+        input=input_data,
+        capture_output=True,
+    )
     if result.returncode:
         raise GitError(result.stderr.decode("utf-8", errors="replace").strip() or "git command failed")
     return result.stdout
@@ -53,7 +82,7 @@ def _stream_cat_file(
 ) -> None:
     """Read a batch of objects without buffering the batch or deadlocking pipes."""
     proc = subprocess.Popen(
-        ["git", "-c", "core.fsmonitor=false", "cat-file", "--batch"],
+        ["git", "-c", "core.fsmonitor=false", "-c", "core.quotepath=false", "cat-file", "--batch"],
         cwd=root,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
@@ -141,12 +170,17 @@ def _record_object_path(
     ignore_spec: pathspec.PathSpec,
     object_id: str,
     path: str,
+    target_rel: str | None,
+    target_is_file: bool,
 ) -> None:
+    if not _path_in_scope(path, target_rel, target_is_file):
+        return
     pair = (object_id, path)
     if pair in seen_pairs:
         return
     seen_pairs.add(pair)
-    paths_by_oid = ignored_paths if ignore_spec.match_file(path) else non_ignored_paths
+    is_ignored = ignore_spec.match_file(path) and not target_is_file
+    paths_by_oid = ignored_paths if is_ignored else non_ignored_paths
     paths = paths_by_oid.setdefault(object_id, [])
     if path not in paths:
         paths.append(path)
@@ -160,6 +194,8 @@ def _add_tip_tree_paths(
     ignored_paths: dict[str, list[str]],
     seen_pairs: set[tuple[str, str]],
     ignore_spec: pathspec.PathSpec,
+    target_rel: str | None,
+    target_is_file: bool,
 ) -> None:
     """Recover additional names for shared blobs in reachable tip trees.
 
@@ -191,7 +227,8 @@ def _add_tip_tree_paths(
                 continue
             path = encoded_path.decode("utf-8", errors="surrogateescape")
             _record_object_path(
-                non_ignored_paths, ignored_paths, seen_pairs, ignore_spec, object_id, path
+                non_ignored_paths, ignored_paths, seen_pairs, ignore_spec, object_id, path,
+                target_rel, target_is_file,
             )
 
 
@@ -265,6 +302,7 @@ def scan_staged(
     baseline: Baseline | None = None,
 ) -> ScanResult:
     root = repo_root(root)
+    target_rel, target_is_file = _resolve_target_scope(root, options)
     result = ScanResult()
     paths: list[str] = []
     for encoded_path in _git(
@@ -280,7 +318,9 @@ def scan_staged(
         if not encoded_path:
             continue
         path = encoded_path.decode("utf-8", errors="surrogateescape")
-        if ignore_spec.match_file(path):
+        if not _path_in_scope(path, target_rel, target_is_file):
+            continue
+        if not target_is_file and ignore_spec.match_file(path):
             result.skipped_files += 1
             continue
         paths.append(path)
@@ -349,13 +389,17 @@ def scan_history(
 ) -> ScanResult:
     """Scan reachable blobs and resolve introducing commits only for hits."""
     root = repo_root(root)
+    target_rel, target_is_file = _resolve_target_scope(root, options)
     result = ScanResult()
     non_ignored_paths: dict[str, list[str]] = {}
     ignored_paths: dict[str, list[str]] = {}
     seen_pairs: set[tuple[str, str]] = set()
     reachable_oids: set[str] = set()
 
-    for rev_list_line in _git(root, "rev-list", "--objects", ref).decode(
+    rev_list_args = ["rev-list", "--objects", ref]
+    if target_rel is not None:
+        rev_list_args.extend(("--", target_rel))
+    for rev_list_line in _git(root, *rev_list_args).decode(
         "utf-8", errors="surrogateescape"
     ).splitlines():
         try:
@@ -366,7 +410,8 @@ def scan_history(
             continue
         reachable_oids.add(object_id)
         _record_object_path(
-            non_ignored_paths, ignored_paths, seen_pairs, ignore_spec, object_id, path
+            non_ignored_paths, ignored_paths, seen_pairs, ignore_spec, object_id, path,
+            target_rel, target_is_file,
         )
 
     if reachable_oids:
@@ -378,6 +423,8 @@ def scan_history(
             ignored_paths,
             seen_pairs,
             ignore_spec,
+            target_rel,
+            target_is_file,
         )
     all_object_ids = dict.fromkeys((*non_ignored_paths, *ignored_paths))
     if not all_object_ids:
@@ -433,7 +480,11 @@ def scan_history(
         first_commit, path_commits = _find_object_history(root, object_id, ref)
         all_paths = list(known_non_ignored)
         for path in path_commits:
-            if path not in all_paths and not ignore_spec.match_file(path):
+            if (
+                _path_in_scope(path, target_rel, target_is_file)
+                and (target_is_file or not ignore_spec.match_file(path))
+                and path not in all_paths
+            ):
                 all_paths.append(path)
         if not all_paths:
             result.skipped_files += len(known_ignored)

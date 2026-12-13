@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import time
@@ -13,6 +14,7 @@ import pytest
 import promptrecon.git as git_scanning
 from promptrecon import cli
 from promptrecon.baseline import Baseline
+from promptrecon.core import scan_worktree
 from promptrecon.models import Rule, ScanOptions, Severity
 
 _REAL_RUN = subprocess.run
@@ -387,6 +389,120 @@ def test_staged_disables_git_configuration_and_external_diff(tmp_path: Path, mon
     assert diff_command.startswith("diff --cached ")
     assert "--no-ext-diff" in diff_command
     assert "--no-textconv" in diff_command
+
+
+def test_staged_subdirectory_and_single_file_targets_are_scoped(tmp_path: Path):
+    root = _repo(tmp_path)
+    (root / "sub").mkdir()
+    (root / "root.py").write_text(f"payload: {_secret()}\n", encoding="utf-8", newline="\n")
+    (root / "sub" / "secret.py").write_text(f"payload: {_secret()}\n", encoding="utf-8", newline="\n")
+    _git(root, "add", "root.py", "sub/secret.py")
+
+    directory_result = git_scanning.scan_staged(
+        root, _options(root / "sub"), _rules(), _ignore()
+    )
+    file_result = git_scanning.scan_staged(
+        root, _options(root / "sub" / "secret.py"), _rules(), _ignore()
+    )
+
+    assert [finding.path for finding in directory_result.findings] == ["sub/secret.py"]
+    assert directory_result.scanned_paths == ["sub/secret.py"]
+    assert [finding.path for finding in file_result.findings] == ["sub/secret.py"]
+    assert file_result.scanned_paths == ["sub/secret.py"]
+
+
+def test_history_subdirectory_and_single_file_targets_exclude_shared_out_of_scope_blob(tmp_path: Path):
+    root = _repo(tmp_path)
+    (root / "sub").mkdir()
+    shared = f"payload: {_secret()}\n"
+    (root / "root.py").write_text(shared, encoding="utf-8", newline="\n")
+    (root / "sub" / "secret.py").write_text(shared, encoding="utf-8", newline="\n")
+    _commit(root, "add shared token inside and outside target")
+
+    directory_result = git_scanning.scan_history(
+        root, _options(root / "sub"), _rules(), _ignore()
+    )
+    file_result = git_scanning.scan_history(
+        root, _options(root / "sub" / "secret.py"), _rules(), _ignore()
+    )
+
+    assert [finding.path for finding in directory_result.findings] == ["sub/secret.py"]
+    assert directory_result.scanned_paths == ["sub/secret.py"]
+    assert [finding.path for finding in file_result.findings] == ["sub/secret.py"]
+    assert file_result.scanned_paths == ["sub/secret.py"]
+
+
+@pytest.mark.parametrize("destination,ignored", [("sub/ignored.py", True), ("outside.py", False)])
+def test_history_subdirectory_keeps_old_path_after_move_out_of_scope_or_into_ignore(
+    tmp_path: Path, destination: str, ignored: bool
+):
+    root = _repo(tmp_path)
+    (root / "sub").mkdir()
+    (root / "sub" / "old.py").write_text(f"payload: {_secret()}\n", encoding="utf-8", newline="\n")
+    first_commit = _commit(root, "add token in target")
+    (root / destination).parent.mkdir(parents=True, exist_ok=True)
+    _git(root, "mv", "sub/old.py", destination)
+    _commit(root, "move token")
+
+    ignores = _ignore("sub/ignored.py") if ignored else _ignore()
+    result = git_scanning.scan_history(root, _options(root / "sub"), _rules(), ignores)
+
+    assert [(finding.path, finding.commit) for finding in result.findings] == [
+        ("sub/old.py", first_commit)
+    ]
+    assert set(result.scanned_paths) == {"sub/old.py"}
+
+
+@pytest.mark.parametrize("mode", ["history", "staged"])
+def test_baseline_create_subdirectory_keeps_target_scope(tmp_path: Path, mode: str):
+    root = _repo(tmp_path)
+    (root / "sub").mkdir()
+    (root / "root.py").write_text(f"payload: {_secret()}\n", encoding="utf-8", newline="\n")
+    (root / "sub" / "clean.py").write_text("payload: clean\n", encoding="utf-8", newline="\n")
+    _commit(root, "add files")
+    if mode == "staged":
+        (root / "root.py").write_text(f"payload: {_secret()}\n", encoding="utf-8", newline="\n")
+        _git(root, "add", "root.py")
+
+    with pytest.raises(SystemExit) as exit_info:
+        cli.main(["baseline", "create", str(root / "sub"), f"--{mode}"])
+    assert exit_info.value.code == 0
+
+    baseline_data = json.loads((root / ".promptrecon.baseline.json").read_text(encoding="utf-8"))
+    assert baseline_data["entries"] == []
+    assert baseline_data["scope"] == {"type": mode, "target": "sub", **({"ref": "--all"} if mode == "history" else {})}
+
+
+def test_unicode_and_space_paths_work_in_worktree_staged_and_history_scans(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    root = _repo(tmp_path, "项目 目录")
+    target = root / "子目录" / "密钥 文件.py"
+    target.parent.mkdir()
+    target.write_text(f"payload: {_secret()}\n", encoding="utf-8", newline="\n")
+    run_calls, popen_calls = _spy_git(monkeypatch)
+
+    options = ScanOptions(root=target, project_root=root)
+    worktree = scan_worktree(options, _rules(), _ignore())
+    assert [finding.path for finding in worktree.findings] == ["子目录/密钥 文件.py"]
+
+    _git(root, "add", "子目录/密钥 文件.py")
+    staged = git_scanning.scan_staged(root, options, _rules(), _ignore())
+    assert [finding.path for finding in staged.findings] == ["子目录/密钥 文件.py"]
+
+    _commit(root, "add unicode path")
+    history = git_scanning.scan_history(root, options, _rules(), _ignore())
+    assert [finding.path for finding in history.findings] == ["子目录/密钥 文件.py"]
+    assert run_calls
+    assert all(
+        call[1:4] == ["-c", "core.fsmonitor=false", "-c"]
+        and call[4:6] == ["core.quotepath=false", "rev-list"]
+        for call in run_calls
+        if "rev-list" in call
+    )
+    assert popen_calls and all(
+        "core.quotepath=false" in call for call in popen_calls
+    )
 
 
 def test_history_many_files_across_commits_remains_fast(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
