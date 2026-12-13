@@ -11,8 +11,13 @@
 
 <p align="center">
   <a href="https://github.com/Ha1baraA11/Prompt-Recon/actions/workflows/ci.yml"><img src="https://github.com/Ha1baraA11/Prompt-Recon/actions/workflows/ci.yml/badge.svg" alt="CI status"></a>
-  <img src="https://img.shields.io/badge/python-3.10--3.15-blue" alt="Python 3.10 to 3.15">
-  <img src="https://img.shields.io/badge/license-MIT-green" alt="MIT license">
+  <a href="https://github.com/Ha1baraA11/Prompt-Recon/commits/main"><img src="https://img.shields.io/github/last-commit/Ha1baraA11/Prompt-Recon" alt="Last commit"></a>
+  <img src="https://img.shields.io/badge/python-3.10--3.15-3776AB?logo=python&logoColor=white" alt="Python 3.10 to 3.15">
+  <a href="./LICENSE"><img src="https://img.shields.io/github/license/Ha1baraA11/Prompt-Recon?color=green" alt="MIT license"></a><br>
+  <img src="https://img.shields.io/badge/mode-100%25%20offline-2EA043" alt="100% offline">
+  <img src="https://img.shields.io/badge/SARIF-2.1.0-0969DA" alt="SARIF 2.1.0">
+  <a href="https://docs.astral.sh/ruff/"><img src="https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json" alt="Ruff"></a>
+  <a href="https://mypy-lang.org/"><img src="https://img.shields.io/badge/mypy-checked-2A6DB2" alt="Checked with mypy"></a>
 </p>
 
 <p align="center">
@@ -39,7 +44,7 @@ Prompt-Recon is an offline-first secret scanner for source code and AI-assisted 
 ## Install
 
 ```bash
-python -m pip install promptrecon
+python -m pip install git+https://github.com/Ha1baraA11/Prompt-Recon.git
 ```
 
 ## Quick start
