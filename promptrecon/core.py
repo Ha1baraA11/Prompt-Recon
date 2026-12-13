@@ -61,6 +61,17 @@ class _Candidate:
     severity_rank: int
 
 
+@dataclass(frozen=True)
+class ContentMatch:
+    """A path-independent match produced by scanning one content blob."""
+
+    rule: Rule
+    line: int
+    secret: str
+    redacted: str
+    start: int
+
+
 def redact(secret: str) -> str:
     """Produce a stable safe representation without revealing the secret."""
     digest = hashlib.sha256(secret.encode("utf-8", "surrogateescape")).hexdigest()[:12]
@@ -87,8 +98,8 @@ def _has_allowlist(content: str, line: int) -> bool:
     return "promptrecon: allow" in current.lower() or "promptrecon: allow-next-line" in previous.lower()
 
 
-def scan_content(content: str | bytes, rules: Iterable[Rule], path: str, *, source: str = "worktree", commit: str | None = None) -> list[Finding]:
-    """Scan content without retaining raw secrets in returned findings."""
+def match_content(content: str | bytes, rules: Iterable[Rule]) -> list[ContentMatch]:
+    """Find and filter secrets in content without binding them to a path."""
     if isinstance(content, bytes):
         content = content.decode("utf-8", errors="replace")
     candidates: list[_Candidate] = []
@@ -126,16 +137,38 @@ def scan_content(content: str | bytes, rules: Iterable[Rule], path: str, *, sour
         accepted.append(candidate)
         accepted_spans.append((candidate.start, candidate.end))
 
-    findings_with_spans = [
-        (Finding(
-            rule_id=candidate.rule.id, path=path, line=candidate.line, severity=candidate.rule.severity,
-            confidence=candidate.rule.confidence, redacted=redact(candidate.secret),
-            fingerprint=fingerprint(candidate.rule.id, path, candidate.secret), source=source, commit=commit,
-        ), candidate.start)
+    matches = [
+        ContentMatch(candidate.rule, candidate.line, candidate.secret, redact(candidate.secret), candidate.start)
         for candidate in accepted
     ]
-    findings_with_spans.sort(key=lambda item: (item[0].line, item[1], item[0].rule_id))
-    return [finding for finding, _ in findings_with_spans]
+    matches.sort(key=lambda match: (match.line, match.start, match.rule.id))
+    return matches
+
+
+def build_finding(
+    match: ContentMatch,
+    path: str,
+    *,
+    source: str = "worktree",
+    commit: str | None = None,
+) -> Finding:
+    """Bind a content match to a path and produce the public finding."""
+    return Finding(
+        rule_id=match.rule.id,
+        path=path,
+        line=match.line,
+        severity=match.rule.severity,
+        confidence=match.rule.confidence,
+        redacted=match.redacted,
+        fingerprint=fingerprint(match.rule.id, path, match.secret),
+        source=source,
+        commit=commit,
+    )
+
+
+def scan_content(content: str | bytes, rules: Iterable[Rule], path: str, *, source: str = "worktree", commit: str | None = None) -> list[Finding]:
+    """Scan content without retaining raw secrets in returned findings."""
+    return [build_finding(match, path, source=source, commit=commit) for match in match_content(content, rules)]
 
 
 def is_scannable_bytes(raw: bytes, max_file_size: int) -> bool:

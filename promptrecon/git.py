@@ -11,7 +11,7 @@ from typing import IO
 import pathspec
 
 from .baseline import Baseline
-from .core import is_scannable_bytes, scan_content
+from .core import build_finding, is_scannable_bytes, match_content, scan_content
 from .models import Rule, ScanOptions, ScanResult
 
 
@@ -195,16 +195,62 @@ def _add_tip_tree_paths(
             _record_object_path(object_paths, seen_pairs, result, ignore_spec, object_id, path)
 
 
-def _find_introducing_commit(root: Path, object_id: str, ref: str) -> str | None:
-    commits = _git(
+def _find_object_history(root: Path, object_id: str, ref: str) -> tuple[str | None, dict[str, str]]:
+    """Return the first relevant commit and each path's first blob introduction."""
+    output = _git(
         root,
         "log",
         ref,
         "--reverse",
-        "--format=%H",
+        "--raw",
+        "--no-abbrev",
+        "--no-renames",
+        "-z",
+        "--format=%x01%H",
         f"--find-object={object_id}",
-    ).decode("ascii", errors="replace").splitlines()
-    return next((commit for commit in commits if commit.strip()), None)
+    )
+    first_commit: str | None = None
+    current_commit: str | None = None
+    path_commits: dict[str, str] = {}
+    pending_metadata: list[bytes] = []
+
+    # With -z, raw metadata and paths are separate NUL fields. Commit format
+    # records remain newline-delimited, so recognize their explicit sentinel
+    # wherever it appears in a field (Git may prefix it with a newline).
+    for field in output.split(b"\0"):
+        sentinel = field.rfind(b"\x01")
+        if sentinel >= 0:
+            sha = field[sentinel + 1 :].strip().decode("ascii", errors="replace")
+            if sha and all(char in "0123456789abcdefABCDEF" for char in sha):
+                current_commit = sha
+                if first_commit is None:
+                    first_commit = sha
+            field = field[:sentinel]
+
+        field = field.strip(b"\n")
+        if field.startswith(b":"):
+            pending_metadata = field.split()
+            continue
+        if pending_metadata:
+            # :oldmode newmode oldoid newoid status path
+            if len(pending_metadata) >= 5 and current_commit is not None:
+                new_oid = pending_metadata[3].decode("ascii", errors="replace")
+                if new_oid == object_id:
+                    path = field.decode("utf-8", errors="surrogateescape")
+                    path_commits.setdefault(path, current_commit)
+            pending_metadata = []
+
+    return first_commit, path_commits
+
+
+def pre_commit_hook_path(root: Path) -> Path:
+    """Resolve Git's configured pre-commit hook path, including worktrees."""
+    top = repo_root(root)
+    raw = _git(top, "rev-parse", "--git-path", "hooks/pre-commit").decode(
+        "utf-8", errors="surrogateescape"
+    ).strip()
+    path = Path(raw)
+    return path if path.is_absolute() else top / path
 
 
 def repo_root(root: Path) -> Path:
@@ -358,11 +404,18 @@ def scan_history(
             result.skipped_files += len(paths)
             return
         result.scanned_files += 1
-        if not scan_content(raw, rules, paths[0], source="history", commit=None):
+        matches = match_content(raw, rules)
+        if not matches:
             return
-        commit = _find_introducing_commit(root, object_id, ref)
-        for path in paths:
-            for finding in scan_content(raw, rules, path, source="history", commit=commit):
+        first_commit, path_commits = _find_object_history(root, object_id, ref)
+        all_paths = list(paths)
+        for path in path_commits:
+            if path not in all_paths and not ignore_spec.match_file(path):
+                all_paths.append(path)
+        for path in all_paths:
+            commit = path_commits.get(path, first_commit)
+            for match in matches:
+                finding = build_finding(match, path, source="history", commit=commit)
                 if baseline and baseline.contains(finding):
                     result.suppressed_findings += 1
                 else:

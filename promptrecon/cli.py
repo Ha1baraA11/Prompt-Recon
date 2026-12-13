@@ -19,7 +19,7 @@ from . import __version__
 from .baseline import compare_baseline, load_baseline, write_baseline, write_baseline_entries
 from .config import Config, load_config
 from .core import build_ignore_spec, scan_worktree
-from .git import GitError, repo_root, scan_history, scan_staged
+from .git import GitError, pre_commit_hook_path, repo_root, scan_history, scan_staged
 from .models import Rule, ScanOptions, ScanResult, Severity
 from .remediation import apply_python_patch, plan_python_patch
 from .reporters import render_report
@@ -257,7 +257,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         else:
             print("[WARN] Pre-commit hook: cannot check outside a Git repository")
     else:
-        hook = repository_root / ".git" / "hooks" / "pre-commit"
+        hook = pre_commit_hook_path(repository_root)
         if not hook.exists():
             print(f"[WARN] Pre-commit hook: not installed ({hook})")
         else:
@@ -401,7 +401,7 @@ def cmd_baseline(args: argparse.Namespace) -> int:
 
 def cmd_hook(args: argparse.Namespace) -> int:
     root = repo_root(Path.cwd())
-    hook = root / ".git" / "hooks" / "pre-commit"
+    hook = pre_commit_hook_path(root)
     marker = "# Managed by Prompt-Recon"
     if args.action == "run":
         namespace = argparse.Namespace(directory=str(root), config=None, baseline=None, staged=True, history=False, ref="--all", rules_dir=None, format="console", output=None, jsonl=None, csv=None, md=None)

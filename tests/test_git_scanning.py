@@ -11,6 +11,7 @@ import pathspec
 import pytest
 
 import promptrecon.git as git_scanning
+from promptrecon import cli
 from promptrecon.baseline import Baseline
 from promptrecon.models import Rule, ScanOptions, Severity
 
@@ -157,6 +158,90 @@ def test_history_reports_all_paths_for_shared_blob(tmp_path: Path):
 
     filtered = git_scanning.scan_history(root, _options(root), _rules(), _ignore("a.py"))
     assert [finding.path for finding in filtered.findings] == ["nested/b.py"]
+
+
+def test_history_tracks_each_path_across_renames_with_one_blob_scan_and_log(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    root = _repo(tmp_path)
+    shared = f"payload: {_secret()}\n"
+    (root / "a.py").write_text(shared)
+    (root / "b.py").write_text(shared)
+    first = _commit(root, "add shared blob")
+    _git(root, "mv", "b.py", "c.py")
+    second = _commit(root, "rename b to c")
+    _git(root, "mv", "c.py", "d.py")
+    third = _commit(root, "rename c to d")
+
+    run_calls, _popen_calls = _spy_git(monkeypatch)
+    match_calls: list[tuple[bytes, tuple[Rule, ...]]] = []
+    original_match = git_scanning.match_content
+
+    def spy_match(content: str | bytes, rules: Any) -> Any:
+        match_calls.append((content if isinstance(content, bytes) else content.encode(), tuple(rules)))
+        return original_match(content, match_calls[-1][1])
+
+    monkeypatch.setattr(git_scanning, "match_content", spy_match)
+
+    result = git_scanning.scan_history(root, _options(root), _rules(), _ignore())
+
+    findings = {finding.path: finding for finding in result.findings}
+    assert set(findings) == {"a.py", "b.py", "c.py", "d.py"}
+    assert findings["a.py"].commit == first
+    assert findings["b.py"].commit == first
+    assert findings["c.py"].commit == second
+    assert findings["d.py"].commit == third
+    assert len({finding.fingerprint for finding in findings.values()}) == 4
+    assert len(match_calls) == 1
+    assert match_calls[0][0] == shared.encode()
+    assert sum(_git_subcommand(call).startswith("log ") for call in run_calls) == 1
+
+
+@pytest.mark.parametrize("hooks_path", ["custom-hooks", "absolute", None])
+@pytest.mark.parametrize("worktree", [False, True])
+def test_hook_path_respects_core_hooks_path_and_worktrees(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    hooks_path: str | None, worktree: bool,
+):
+    root = _repo(tmp_path)
+    (root / "tracked.txt").write_text("clean\n")
+    _commit(root, "initial commit")
+    if worktree:
+        linked = tmp_path / "linked"
+        _git(root, "worktree", "add", "-qb", "linked", str(linked))
+        target = linked
+    else:
+        target = root
+
+    if hooks_path is not None:
+        configured_path = tmp_path / "absolute-hooks" if hooks_path == "absolute" else target / hooks_path
+        _git(root, "config", "core.hooksPath", str(configured_path) if hooks_path == "absolute" else hooks_path)
+    else:
+        configured_path = root / ".git" / "hooks"
+        if worktree:
+            # Default hooks live in the shared git directory for linked worktrees.
+            configured_path = Path(_git(target, "rev-parse", "--git-path", "hooks").decode().strip())
+            if not configured_path.is_absolute():
+                configured_path = target / configured_path
+
+    expected = configured_path / "pre-commit"
+    assert git_scanning.pre_commit_hook_path(target) == expected
+    monkeypatch.chdir(target)
+
+    with pytest.raises(SystemExit) as exit_info:
+        cli.main(["hook", "install"])
+    assert exit_info.value.code == 0
+    assert expected.is_file()
+    assert "Managed by Prompt-Recon" in expected.read_text(encoding="utf-8")
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as exit_info:
+        cli.main(["doctor", str(target)])
+    assert exit_info.value.code == 0
+    assert "managed by Prompt-Recon" in capsys.readouterr().out
+    with pytest.raises(SystemExit) as exit_info:
+        cli.main(["hook", "uninstall"])
+    assert exit_info.value.code == 0
+    assert not expected.exists()
 
 
 def test_history_ref_isolation_and_introducing_commit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
