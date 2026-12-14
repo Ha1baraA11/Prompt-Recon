@@ -321,6 +321,10 @@ def _managed_hook_status(raw: bytes) -> str:
     return "modified"
 
 
+def _hook_is_executable(hook: Path) -> bool:
+    return True if os.name == "nt" else os.access(hook, os.X_OK)
+
+
 def _valid_pythonpath_line(line: str) -> bool:
     prefix = "export PYTHONPATH="
     if not line.startswith(prefix):
@@ -445,7 +449,13 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             else:
                 status = _managed_hook_status(hook_content)
                 if status == "intact":
-                    print(f"[OK] Pre-commit hook: managed by Prompt-Recon ({hook})")
+                    if _hook_is_executable(hook):
+                        print(f"[OK] Pre-commit hook: managed by Prompt-Recon ({hook})")
+                    else:
+                        print(
+                            "[WARN] Pre-commit hook: installed but not executable; "
+                            f"run 'promptrecon hook install' to fix ({hook})"
+                        )
                 elif status == "modified":
                     print(f"[WARN] Pre-commit hook: managed hook modification or integrity mismatch ({hook})")
                 else:

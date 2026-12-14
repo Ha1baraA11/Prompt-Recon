@@ -85,15 +85,54 @@ def compare_baseline(baseline: Baseline, findings: Iterable[Finding]) -> Baselin
     )
 
 
+def _baseline_io_error(path: Path, exc: Exception) -> ValueError:
+    message = "permission denied" if isinstance(exc, PermissionError) else str(exc)
+    return ValueError(f"invalid baseline {path}: {message}")
+
+
 def load_baseline(path: Path | None, *, require_exists: bool = False) -> Baseline:
-    if path is None or not path.exists():
+    if path is None:
         if require_exists:
             raise ValueError(f"baseline does not exist: {path}")
         return Baseline(frozenset())
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise ValueError(f"invalid baseline {path}: {exc}") from exc
+        link_info = path.lstat()
+    except FileNotFoundError:
+        if require_exists:
+            raise ValueError(f"baseline does not exist: {path}") from None
+        return Baseline(frozenset())
+    except OSError as exc:
+        raise _baseline_io_error(path, exc) from exc
+    if stat.S_ISLNK(link_info.st_mode):
+        try:
+            target_info = path.stat()
+        except FileNotFoundError as exc:
+            raise ValueError(f"invalid baseline {path}: dangling symlink") from exc
+        except OSError as exc:
+            raise _baseline_io_error(path, exc) from exc
+    else:
+        target_info = link_info
+    if not stat.S_ISREG(target_info.st_mode):
+        raise ValueError(f"invalid baseline {path}: not a regular file")
+
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise _baseline_io_error(path, exc) from exc
+    try:
+        fd_info = os.fstat(fd)
+        if not stat.S_ISREG(fd_info.st_mode):
+            raise ValueError(f"invalid baseline {path}: not a regular file")
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            raw_bytes = handle.read()
+        payload = json.loads(raw_bytes.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise _baseline_io_error(path, exc) from exc
+    finally:
+        if fd >= 0:
+            os.close(fd)
     version = payload.get("version") if isinstance(payload, dict) else None
     if (
         not isinstance(payload, dict)

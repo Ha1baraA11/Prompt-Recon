@@ -1260,3 +1260,66 @@ def test_history_many_files_across_commits_remains_fast(tmp_path: Path, monkeypa
     assert elapsed < 10
     assert sum(_git_subcommand(call).startswith("log ") for call in run_calls) == 0
     assert len(popen_calls) == 1
+
+
+def test_doctor_reports_nonexecutable_managed_hook_and_install_restores_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    if os.name == "nt":
+        pytest.skip("POSIX executable bits are unavailable")
+    root = _repo(tmp_path)
+    monkeypatch.chdir(root)
+    hook = root / ".git" / "hooks" / "pre-commit"
+    assert _invoke_hook(["install"]) == 0
+    hook.chmod(0o644)
+    mode_before = hook.stat().st_mode
+    with pytest.raises(SystemExit) as doctor_exit:
+        cli.main(["doctor", str(root)])
+    assert doctor_exit.value.code == 0
+    assert "[WARN] Pre-commit hook: installed but not executable" in capsys.readouterr().out
+    assert hook.stat().st_mode == mode_before
+
+    git_env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+    git_hook = _REAL_RUN(
+        ["git", "-c", "core.fsmonitor=false", "hook", "run", "pre-commit"],
+        cwd=root, env=git_env, capture_output=True, check=False,
+    )
+    hook_run_supported = (
+        b"unknown subcommand" not in git_hook.stderr.lower()
+        and b"not a git command" not in git_hook.stderr.lower()
+    )
+    if hook_run_supported:
+        assert git_hook.returncode != 0
+
+    assert _invoke_hook(["install"]) == 0
+    assert os.access(hook, os.X_OK)
+    if hook_run_supported:
+        restored_hook = _REAL_RUN(
+            ["git", "-c", "core.fsmonitor=false", "hook", "run", "pre-commit"],
+            cwd=root, env=git_env, capture_output=True, check=False,
+        )
+        assert restored_hook.returncode == 0
+    with pytest.raises(SystemExit) as doctor_exit:
+        cli.main(["doctor", str(root)])
+    assert doctor_exit.value.code == 0
+    assert "[OK] Pre-commit hook: managed by Prompt-Recon" in capsys.readouterr().out
+
+
+def test_modified_nonexecutable_managed_hook_keeps_protection_and_force_backup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    if os.name == "nt":
+        pytest.skip("POSIX executable bits are unavailable")
+    root = _repo(tmp_path)
+    monkeypatch.chdir(root)
+    hook = root / ".git" / "hooks" / "pre-commit"
+    assert _invoke_hook(["install"]) == 0
+    hook.write_bytes(hook.read_bytes() + b"# local edit\n")
+    hook.chmod(0o644)
+    edited = hook.read_bytes()
+    assert _invoke_hook(["install"]) == 2
+    assert hook.read_bytes() == edited
+    assert _invoke_hook(["install", "--force"]) == 0
+    backup = hook.with_name("pre-commit.bak")
+    assert backup.read_bytes() == edited
+    assert cli._managed_hook_status(hook.read_bytes()) == "intact"

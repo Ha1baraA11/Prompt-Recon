@@ -1576,6 +1576,89 @@ def test_partial_unverified_entry_survives_full_migration_until_observed_then_pr
     capsys.readouterr()
 
 
+def test_v1_2_baseline_loader_rejects_unsafe_files_and_preserves_safe_links(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    if os.name != "nt" and hasattr(os, "mkfifo"):
+        fifo = tmp_path / "baseline.fifo"
+        os.mkfifo(fifo)
+        fifo_link = tmp_path / "baseline-fifo-link"
+        fifo_link.symlink_to(fifo)
+        project = tmp_path / "project"
+        project.mkdir()
+        _baseline_git(project, "init", "-q")
+        commands = (
+            ["baseline", "update", str(project)],
+            ["baseline", "prune", str(project)],
+            ["baseline", "audit", str(project)],
+            ["baseline", "diff", str(project)],
+            ["doctor", str(project)],
+            ["scan", str(project)],
+        )
+        for target in (fifo, fifo_link):
+            for command in commands:
+                completed = subprocess.run(
+                    [sys.executable, "-m", "promptrecon", *command, "--baseline", str(target)],
+                    cwd=project, capture_output=True, text=True, timeout=5,
+                )
+                assert completed.returncode == 2, (command, completed.stdout, completed.stderr)
+
+    dangling = tmp_path / "dangling-baseline"
+    try:
+        dangling.symlink_to(tmp_path / "absent-baseline")
+    except (OSError, NotImplementedError):
+        dangling = None
+    if dangling is not None:
+        with pytest.raises(ValueError, match="dangling symlink"):
+            load_baseline(dangling)
+    directory = tmp_path / "baseline-directory"
+    directory.mkdir()
+    with pytest.raises(ValueError, match="not a regular file"):
+        load_baseline(directory)
+
+    regular = tmp_path / "regular-baseline.json"
+    regular.write_text('{"version": 2, "entries": []}\n', encoding="utf-8", newline="\n")
+    regular_link = tmp_path / "regular-baseline-link"
+    hardlink = tmp_path / "regular-baseline-hardlink"
+    try:
+        regular_link.symlink_to(regular)
+        os.link(regular, hardlink)
+    except (OSError, NotImplementedError):
+        regular_link = None
+        hardlink = None
+    if regular_link is not None:
+        assert load_baseline(regular_link).entries == frozenset()
+    if hardlink is not None:
+        assert load_baseline(hardlink).entries == frozenset()
+
+    real_open = baseline_module.os.open
+    monkeypatch.setattr(
+        baseline_module.os, "open",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(PermissionError("denied")),
+    )
+    with pytest.raises(ValueError, match="permission denied"):
+        load_baseline(regular)
+    monkeypatch.setattr(baseline_module.os, "open", real_open)
+
+
+def test_v1_2_baseline_loader_rejects_nonregular_descriptor_without_reading(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    if not hasattr(os, "pipe"):
+        pytest.skip("pipes are unavailable")
+    path = tmp_path / "baseline.json"
+    path.write_text('{"version": 2, "entries": []}\n', encoding="utf-8", newline="\n")
+    read_fd, write_fd = os.pipe()
+    monkeypatch.setattr(baseline_module.os, "open", lambda *_args, **_kwargs: read_fd)
+    monkeypatch.setattr(
+        baseline_module.os, "fdopen",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("descriptor was read")),
+    )
+    with pytest.raises(ValueError, match="not a regular file"):
+        load_baseline(path)
+    os.close(write_fd)
+
+
 @pytest.mark.parametrize("legacy_version", [1, 2], ids=["legacy-v1", "legacy-v2"])
 def test_legacy_migration_preserves_explicitly_unverified_entries(
     tmp_path: Path, legacy_version: int, capsys
