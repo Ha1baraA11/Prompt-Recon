@@ -94,13 +94,23 @@ def _scan_with_rules(args: argparse.Namespace, *, use_baseline: bool = True) -> 
     if args.staged and not getattr(args, "config", None):
         staged_config = read_staged_blob(context.project_root, ".promptrecon.toml")
         config = load_config_bytes(staged_config, "index:.promptrecon.toml") if staged_config is not None else Config()
+        config_source = "Git index" if staged_config is not None else "Built-in defaults"
+        config_display_path = "index:.promptrecon.toml"
+        config_state = "found" if staged_config is not None else "not found; using defaults"
     else:
         config = load_config(config_path, require_exists=bool(getattr(args, "config", None)))
+        config_found = config_path.is_file()
+        config_source = "File" if config_found else "Built-in defaults"
+        config_display_path = str(config_path)
+        config_state = "found" if config_found else "not found; using defaults"
     baseline = load_baseline(Path(args.baseline), require_exists=True) if use_baseline and args.baseline else None
     options = ScanOptions(root=context.target, max_file_size=config.max_file_size, source=context.source, project_root=context.project_root)
     rules = _rules(config, args.rules_dir)
     ignore_texts = staged_ignore_file_texts(context.project_root) if args.staged else _worktree_ignore_file_texts(context.project_root)
     args._scan_config = config
+    args._scan_config_source = config_source
+    args._scan_config_display_path = config_display_path
+    args._scan_config_state = config_state
     args._scan_ignore_texts = ignore_texts
     ignore_spec = build_ignore_spec(
         context.project_root,
@@ -129,14 +139,17 @@ def cmd_scan(args: argparse.Namespace) -> int:
     always_protected_paths: list[Path] = []
     if context.target.is_file():
         always_protected_paths.append(context.target)
-    if args.config or config_path.exists():
-        always_protected_paths.append(config_path)
+    always_protected_paths.extend(
+        (
+            config_path,
+            context.project_root / ".promptrecon.toml",
+            context.project_root / ".promptrecon.baseline.json",
+            context.project_root / ".promptignore",
+            context.project_root / ".gitignore",
+        )
+    )
     if args.baseline:
         always_protected_paths.append(Path(args.baseline))
-    default_baseline_path = context.project_root / ".promptrecon.baseline.json"
-    if default_baseline_path.exists():
-        always_protected_paths.append(default_baseline_path)
-
     protected_paths = [context.project_root / path for path in result.scanned_paths]
     protected_paths.extend(context.project_root / finding.path for finding in result.findings)
     protected_roots = tuple(
@@ -187,11 +200,14 @@ def _print_scan_diagnostics(args: argparse.Namespace, result: ScanResult, rules:
 
     baseline_path = Path(args.baseline) if args.baseline else None
     baseline = load_baseline(baseline_path, require_exists=True) if baseline_path else None
-    config_state = "found" if config_path.is_file() else "not found; using defaults"
+    config_source = getattr(args, "_scan_config_source", "Built-in defaults")
+    config_display_path = getattr(args, "_scan_config_display_path", str(config_path))
+    config_state = getattr(args, "_scan_config_state", "not found; using defaults")
     baseline_state = f"{baseline_path} ({len(baseline.entries) if baseline else 0} entries)" if baseline_path else "not configured (0 entries)"
     print(f"Target: {target}", file=sys.stderr)
     print(f"Mode: {mode}", file=sys.stderr)
-    print(f"Config: {config_path} ({config_state})", file=sys.stderr)
+    print(f"Config source: {config_source}", file=sys.stderr)
+    print(f"Config: {config_display_path} ({config_state})", file=sys.stderr)
     print(f"Active rules: {len(rules)}", file=sys.stderr)
     print(f"Baseline: {baseline_state}", file=sys.stderr)
     print(

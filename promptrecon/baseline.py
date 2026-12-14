@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 import tempfile
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -134,10 +135,18 @@ def write_baseline_entries(
     config_fingerprint: str | None = None,
     unverified_entries: Iterable[str] = (),
 ) -> None:
-    if path.exists() and not force:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        info = None
+    if info is not None and (
+        not stat.S_ISREG(info.st_mode) or info.st_nlink > 1
+    ):
+        raise ValueError(f"refusing to write unsafe baseline target: {path}")
+    if info is not None and not force:
         raise FileExistsError(f"baseline already exists: {path}; use --force to replace it")
     path.parent.mkdir(parents=True, exist_ok=True)
-    existing_mode = path.stat().st_mode if path.exists() else None
+    existing_mode = info.st_mode if info is not None else None
     entries_set = set(entries)
     unverified_set = set(unverified_entries)
     if not all(isinstance(entry, str) and re.fullmatch(r"[0-9a-f]{64}", entry) for entry in entries_set):

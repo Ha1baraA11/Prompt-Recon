@@ -16,6 +16,8 @@ else:  # pragma: no cover - Python 3.10
 
 from .models import Rule, Severity
 
+MAX_CONFIG_FILE_SIZE = min(1024 * 1024 * 1024, sys.maxsize - 1)
+
 
 @dataclass(frozen=True)
 class Config:
@@ -105,6 +107,8 @@ def load_config_bytes(data: bytes, source: str = "<config>") -> Config:
         raise ValueError("scan.disable_rules must be a list of strings")
     if isinstance(max_file_size, bool) or not isinstance(max_file_size, int) or max_file_size <= 0:
         raise ValueError("scan.max_file_size must be a positive integer")
+    if max_file_size > MAX_CONFIG_FILE_SIZE:
+        raise ValueError(f"scan.max_file_size must not exceed {MAX_CONFIG_FILE_SIZE}")
     raw_rules = raw.get("rule", [])
     if not isinstance(raw_rules, list):
         raise ValueError("[[rule]] must be a list of tables")

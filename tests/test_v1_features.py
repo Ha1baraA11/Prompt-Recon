@@ -824,6 +824,79 @@ def test_baseline_diff_reports_changes_without_writing_file(tmp_path: Path):
     assert baseline_path.read_bytes() == before
 
 
+@pytest.mark.parametrize(
+    ("kind", "action"),
+    [
+        (kind, action)
+        for kind in ("live-symlink", "dangling-symlink", "hardlink", "fifo", "directory")
+        for action in ("create", "create-force", "update", "prune")
+    ],
+)
+def test_baseline_writer_refuses_unsafe_targets_for_all_write_actions(
+    tmp_path: Path, kind: str, action: str
+):
+    target = tmp_path / "target.json"
+    outside = tmp_path / "outside.json"
+    outside.write_text("preserve this file\n", encoding="utf-8", newline="\n")
+    try:
+        if kind == "live-symlink":
+            target.symlink_to(outside)
+        elif kind == "dangling-symlink":
+            target.symlink_to(tmp_path / "missing.json")
+        elif kind == "hardlink":
+            os.link(outside, target)
+        elif kind == "fifo":
+            if os.name == "nt" or not hasattr(os, "mkfifo"):
+                pytest.skip("FIFO files are not available")
+            os.mkfifo(target)
+        else:
+            target.mkdir()
+    except (NotImplementedError, OSError) as exc:
+        pytest.skip(f"cannot create {kind}: {exc}")
+
+    force = action != "create"
+    with pytest.raises(ValueError, match="unsafe baseline target"):
+        write_baseline_entries(target, ["a" * 64], force=force)
+
+    if kind == "live-symlink":
+        assert target.is_symlink() and target.readlink() == outside
+        assert outside.read_text(encoding="utf-8") == "preserve this file\n"
+    elif kind == "dangling-symlink":
+        assert target.is_symlink()
+    elif kind == "hardlink":
+        assert os.stat(target).st_nlink > 1
+        assert outside.read_text(encoding="utf-8") == "preserve this file\n"
+    elif kind == "fifo":
+        assert stat.S_ISFIFO(target.lstat().st_mode)
+    else:
+        assert target.is_dir()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows symlink creation may require elevated privileges")
+def test_baseline_read_actions_and_scan_accept_symlinked_baselines(tmp_path: Path):
+    target = tmp_path / "sample"
+    target.mkdir()
+    (target / "clean.py").write_text("value = 1\n", encoding="utf-8", newline="\n")
+    real_baseline = tmp_path / "real-baseline.json"
+    write_baseline_entries(real_baseline, [])
+    baseline_link = tmp_path / "baseline-link.json"
+    baseline_link.symlink_to(real_baseline)
+
+    audit = _baseline_command("audit", target, baseline_link)
+    diff = _baseline_command("diff", target, baseline_link)
+    scan = subprocess.run(
+        [sys.executable, "-m", "promptrecon", "scan", str(target), "--baseline", str(baseline_link)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert audit.returncode == 0
+    assert diff.returncode == 0
+    assert scan.returncode == 0
+    assert baseline_link.is_symlink()
+
+
 @pytest.mark.parametrize("action", ["audit", "prune", "diff"])
 def test_baseline_read_actions_require_existing_file(action: str, tmp_path: Path):
     target = tmp_path / "sample"

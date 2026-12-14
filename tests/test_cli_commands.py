@@ -834,6 +834,100 @@ def test_scan_verbose_and_quiet_are_mutually_exclusive():
     assert "not allowed with argument" in result.stderr
 
 
+@pytest.mark.parametrize(
+    "reserved_name",
+    [".promptrecon.toml", ".promptrecon.baseline.json", ".promptignore", ".gitignore"],
+)
+def test_scan_protects_nonexistent_reserved_project_paths(tmp_path: Path, reserved_name: str):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "clean.py").write_text("value = 1\n", encoding="utf-8", newline="\n")
+    destination = project / reserved_name
+    assert not destination.exists()
+
+    result = _run("scan", str(project), "--format", "json", "--output", str(destination), cwd=tmp_path)
+
+    assert result.returncode == 2
+    assert "refusing to overwrite protected input/state file" in result.stderr
+    assert not destination.exists()
+
+
+@pytest.mark.parametrize("max_file_size", [1024**3 + 1, 2**63 - 1])
+@pytest.mark.parametrize("command", ["doctor", "scan"])
+def test_commands_reject_oversized_config_max_file_size_with_exit_two(
+    tmp_path: Path, max_file_size: int, command: str
+):
+    config = tmp_path / ".promptrecon.toml"
+    config.write_text(
+        f"[scan]\nmax_file_size = {max_file_size}\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    if command == "doctor":
+        result = _run("doctor", str(tmp_path), cwd=tmp_path)
+        assert "[ERROR] Config" in result.stdout
+    else:
+        result = _run("scan", str(tmp_path), cwd=tmp_path)
+
+    assert result.returncode == 2
+    assert "scan.max_file_size must not exceed" in result.stdout + result.stderr
+    assert "OverflowError" not in result.stdout + result.stderr
+
+
+def test_staged_verbose_reports_config_source_from_git_index(tmp_path: Path):
+    repository = tmp_path / "staged config source"
+    _init_git_repo(repository)
+    environment = {
+        **os.environ,
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_SYSTEM": os.devnull,
+        "GIT_CONFIG_NOSYSTEM": "1",
+    }
+    subprocess.run(
+        ["git", "config", "user.name", "Prompt Recon Test"],
+        cwd=repository,
+        env=environment,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "config", "user.email", "promptrecon@example.invalid"],
+        cwd=repository,
+        env=environment,
+        check=True,
+        capture_output=True,
+    )
+    (repository / ".promptrecon.toml").write_text(
+        '[scan]\nmax_file_size = 4096\n', encoding="utf-8", newline="\n"
+    )
+    (repository / "clean.txt").write_text("ordinary content\n", encoding="utf-8", newline="\n")
+    subprocess.run(
+        ["git", "-c", "core.fsmonitor=false", "add", ".promptrecon.toml", "clean.txt"],
+        cwd=repository,
+        env=environment,
+        check=True,
+        capture_output=True,
+    )
+    (repository / ".promptrecon.toml").unlink()
+
+    indexed = _run("scan", "--staged", "--verbose", cwd=repository)
+    assert indexed.returncode == 0, indexed.stderr
+    assert "Config source: Git index" in indexed.stderr
+    assert "Config: index:.promptrecon.toml (found)" in indexed.stderr
+
+    subprocess.run(
+        ["git", "rm", "--cached", ".promptrecon.toml"],
+        cwd=repository,
+        env=environment,
+        check=True,
+        capture_output=True,
+    )
+    defaults = _run("scan", "--staged", "--verbose", cwd=repository)
+    assert defaults.returncode == 0, defaults.stderr
+    assert "Config source: Built-in defaults" in defaults.stderr
+    assert "Config: index:.promptrecon.toml (not found; using defaults)" in defaults.stderr
+
+
 def test_quiet_report_keeps_errors_on_stderr(capsys: pytest.CaptureFixture[str]):
     path = f"nested/{'x' * 120}.txt"
     finding = Finding("sample_rule", path, 1, Severity.HIGH, 1.0, "[REDACTED]", "a" * 64)
