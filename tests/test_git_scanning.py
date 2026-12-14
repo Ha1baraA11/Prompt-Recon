@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 import time
 from collections.abc import Sequence
 from pathlib import Path
@@ -35,6 +36,7 @@ def _git(repo: Path, *args: str) -> bytes:
         {
             "GIT_CONFIG_GLOBAL": os.devnull,
             "GIT_CONFIG_SYSTEM": os.devnull,
+            "GIT_CONFIG_NOSYSTEM": "1",
         }
     )
     completed = _REAL_RUN(["git", *args], cwd=repo, env=env, capture_output=True, check=False)
@@ -51,6 +53,7 @@ def _repo(tmp_path: Path, name: str = "repo") -> Path:
         {
             "GIT_CONFIG_GLOBAL": os.devnull,
             "GIT_CONFIG_SYSTEM": os.devnull,
+            "GIT_CONFIG_NOSYSTEM": "1",
         }
     )
     initialized = _REAL_RUN(["git", "init", "-q", "-b", "main"], cwd=root, env=env, capture_output=True, check=False)
@@ -285,6 +288,181 @@ def test_hook_path_respects_core_hooks_path_and_worktrees(
         cli.main(["hook", "uninstall"])
     assert exit_info.value.code == 0
     assert not expected.exists()
+
+
+def _invoke_hook(args: list[str]) -> int:
+    try:
+        cli.main(["hook", *args])
+    except SystemExit as exc:
+        return int(exc.code)
+    return 0
+
+
+def test_hook_integrity_protects_edits_and_force_backups(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    root = _repo(tmp_path)
+    monkeypatch.chdir(root)
+    hook = root / ".git" / "hooks" / "pre-commit"
+    assert _invoke_hook(["install"]) == 0
+    intact = hook.read_bytes()
+    assert b"# Managed-SHA256: " in intact and cli._managed_hook_status(intact) == "intact"
+    hook.write_bytes(intact + b"# user addition\n")
+    edited = hook.read_bytes()
+    assert _invoke_hook(["install"]) == 2
+    assert _invoke_hook(["uninstall"]) == 2
+    assert hook.read_bytes() == edited
+    if os.name != "nt":
+        hook.chmod(0o640)
+    for backup_name in ("pre-commit.bak", "pre-commit.bak.1", "pre-commit.bak.2"):
+        original = hook.read_bytes()
+        original_mode = hook.stat().st_mode
+        assert _invoke_hook(["install", "--force"]) == 0
+        backup = hook.with_name(backup_name)
+        assert backup.read_bytes() == original
+        if os.name != "nt":
+            assert backup.stat().st_mode == original_mode
+        # Make the next install require another backup.
+        hook.write_bytes(b"third party\n")
+    assert hook.with_name("pre-commit.bak.2").exists()
+
+
+def test_hook_force_backup_failure_preserves_original(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    root = _repo(tmp_path)
+    monkeypatch.chdir(root)
+    hook = root / ".git" / "hooks" / "pre-commit"
+    original = b"third party hook\n"
+    hook.write_bytes(original)
+    monkeypatch.setattr(cli.os, "open", lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("backup failed")))
+    assert _invoke_hook(["install", "--force"]) == 2
+    assert hook.read_bytes() == original
+    assert not hook.with_name("pre-commit.bak").exists()
+
+
+@pytest.mark.parametrize("target", ["symlink", "dangling", "hardlink", "directory", "fifo"])
+def test_hook_install_refuses_unsafe_targets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], target: str
+):
+    if target == "fifo" and (os.name == "nt" or not hasattr(os, "mkfifo")):
+        pytest.skip("FIFO is unavailable")
+    root = _repo(tmp_path)
+    monkeypatch.chdir(root)
+    hook = root / ".git" / "hooks" / "pre-commit"
+    other = tmp_path / "other"
+    other.write_bytes(b"third party\n")
+    missing = tmp_path / "missing"
+    try:
+        if target == "symlink":
+            hook.symlink_to(other)
+        elif target == "dangling":
+            hook.symlink_to(missing)
+        elif target == "hardlink":
+            os.link(other, hook)
+        elif target == "directory":
+            hook.mkdir()
+        else:
+            os.mkfifo(hook)
+    except OSError:
+        pytest.skip("symlink creation is unavailable")
+    assert _invoke_hook(["install", "--force"]) == 2
+    assert _invoke_hook(["uninstall"]) == 2
+    assert not missing.exists()
+    assert hook.is_symlink() if target in ("symlink", "dangling") else True
+    with pytest.raises(SystemExit) as doctor_exit:
+        cli.main(["doctor", str(root)])
+    assert doctor_exit.value.code == 0
+    assert "unsafe hook target" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("legacy", [
+    b'#!/bin/sh\n# Managed by Prompt-Recon\nexport PYTHONPATH="/tmp/package:$PYTHONPATH"\ncd "/tmp/repo"\nexec "/usr/bin/python3" -m promptrecon.hooks.pre_commit\n',
+    b'#!/bin/sh\n# Managed by Prompt-Recon\nexport PYTHONPATH=\'C:\\pkg\'"${PYTHONPATH:+;$PYTHONPATH}"\nexec \'C:\\Python313\\python.exe\' -m promptrecon.hooks.pre_commit\n',
+    None,
+])
+def test_hook_recognizes_legacy_templates_and_rejects_truncated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], legacy: bytes | None
+):
+    root = _repo(tmp_path)
+    monkeypatch.chdir(root)
+    hook = root / ".git" / "hooks" / "pre-commit"
+    if legacy is None:
+        package = cli.Path(cli.__file__).resolve().parent.parent
+        pyexpr = f'{cli.shlex.quote(str(package))}"${{PYTHONPATH:+{os.pathsep}$PYTHONPATH}}"'
+        legacy = f'#!/bin/sh\n# Managed by Prompt-Recon\nexport PYTHONPATH={pyexpr}\nexec {cli.shlex.quote(sys.executable)} -m promptrecon.hooks.pre_commit\n'.encode()
+    assert cli._managed_hook_status(legacy) == "intact"
+    truncated = b"#!/bin/sh\n# Managed by Prompt-Recon\n"
+    assert cli._managed_hook_status(truncated) == "modified"
+    hook.write_bytes(truncated)
+    with pytest.raises(SystemExit) as doctor_exit:
+        cli.main(["doctor", str(root)])
+    assert doctor_exit.value.code == 0
+    assert "modification or integrity mismatch" in capsys.readouterr().out
+    assert _invoke_hook(["uninstall"]) == 2
+    assert hook.read_bytes() == truncated
+
+
+def test_hook_custom_hooks_path_and_linked_worktree_protect_modifications_and_links(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    root = _repo(tmp_path)
+    (root / "base.txt").write_text("clean\n", encoding="utf-8", newline="\n")
+    _commit(root, "initial")
+    custom_hooks = tmp_path / "shared-hooks"
+    custom_hooks.mkdir()
+    _git(root, "config", "core.hooksPath", str(custom_hooks))
+    linked = tmp_path / "linked-worktree"
+    _git(root, "worktree", "add", "-q", "-b", "wt-branch", str(linked))
+    monkeypatch.chdir(linked)
+    hook = custom_hooks / "pre-commit"
+    assert _invoke_hook(["install"]) == 0
+    hook.write_bytes(hook.read_bytes() + b"echo keep-me\n")
+    assert _invoke_hook(["install"]) == 2
+    assert _invoke_hook(["uninstall"]) == 2
+    assert _invoke_hook(["install", "--force"]) == 0
+    assert hook.with_name("pre-commit.bak").exists()
+    assert _invoke_hook(["uninstall"]) == 0
+    missing = tmp_path / "missing-worktree-hook"
+    try:
+        hook.symlink_to(missing)
+    except OSError:
+        pytest.skip("symlink creation is unavailable")
+    assert _invoke_hook(["install", "--force"]) == 2
+    assert not missing.exists()
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b"# Managed by Prompt-Recon\xff\n",
+        b"#!/bin/sh\r\n# Managed by Prompt-Recon\r\n",
+        b'#!/bin/sh\n# Managed by Prompt-Recon\nexport PYTHONPATH="/unclosed\ncd "/tmp"\nexec "py" -m promptrecon.hooks.pre_commit\n',
+        b"#!/bin/sh\n# Managed by Prompt-Recon\nnot-export\nexec py -m promptrecon.hooks.pre_commit\n",
+        b'#!/bin/sh\n# Managed by Prompt-Recon\nexport PYTHONPATH=\'unclosed"${PYTHONPATH:+:$PYTHONPATH}"\nexec py -m promptrecon.hooks.pre_commit\n',
+        b'#!/bin/sh\n# Managed by Prompt-Recon\nexport PYTHONPATH=/pkg;evil\nexec py -m promptrecon.hooks.pre_commit\n',
+        b'#!/bin/sh\n# Managed by Prompt-Recon\nexport PYTHONPATH=/pkg"${PYTHONPATH:+:$PYTHONPATH}"\nexec "unclosed\n',
+        b'#!/bin/sh\n# Managed by Prompt-Recon\nexport PYTHONPATH=/pkg"${PYTHONPATH:+:$PYTHONPATH}"\nexec py -m other.module\n',
+    ],
+)
+def test_managed_hook_status_rejects_malformed_or_tampered_variants(raw: bytes):
+    assert cli._managed_hook_status(raw) == "modified"
+
+
+def test_hook_atomic_write_and_backup_cleanup_on_io_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    root = _repo(tmp_path)
+    monkeypatch.chdir(root)
+    hook = root / ".git" / "hooks" / "pre-commit"
+    original = b"#!/bin/sh\necho keep\n"
+    hook.write_bytes(original)
+
+    monkeypatch.setattr(cli.os, "chmod", lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("chmod failed")))
+    assert _invoke_hook(["install", "--force"]) == 2
+    assert hook.read_bytes() == original
+    assert not hook.with_name("pre-commit.bak").exists()
+
+    monkeypatch.undo()
+    monkeypatch.chdir(root)
+    monkeypatch.setattr(cli.os, "replace", lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("replace failed")))
+    assert _invoke_hook(["install", "--force"]) == 2
+    assert hook.read_bytes() == original
+    assert not list(hook.parent.glob(".pre-commit.*"))
 
 
 def test_history_ref_isolation_and_introducing_commit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

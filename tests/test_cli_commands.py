@@ -417,8 +417,7 @@ def test_doctor_reports_healthy_repository_and_tooling(tmp_path: Path):
 def test_doctor_recognizes_managed_hook(tmp_path: Path):
     repository = tmp_path / "repo"
     _init_git_repo(repository)
-    hook = repository / ".git" / "hooks" / "pre-commit"
-    hook.write_text("#!/bin/sh\n# Managed by Prompt-Recon\n", encoding="utf-8")
+    assert _run("hook", "install", cwd=repository).returncode == 0
 
     result = _run("doctor", str(repository))
 

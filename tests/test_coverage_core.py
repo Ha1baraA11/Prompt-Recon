@@ -235,7 +235,7 @@ def test_cli_doctor_repository_hooks_git_and_invalid_inputs(
     init_git_repo(repo)
     monkeypatch.chdir(repo)
     hook = repo / ".git" / "hooks" / "pre-commit"
-    hook.write_text("#!/bin/sh\n# Managed by Prompt-Recon\n", encoding="utf-8")
+    assert invoke(["hook", "install"]) == 0
     assert invoke(["doctor", str(repo)]) == 0
     assert "managed by Prompt-Recon" in capsys.readouterr().out
     hook.write_text("#!/bin/sh\necho other\n", encoding="utf-8")

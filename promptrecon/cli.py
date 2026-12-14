@@ -245,6 +245,95 @@ max_file_size = 2097152
     return 0
 
 
+def _hook_target_state(path: Path) -> tuple[os.stat_result | None, str | None]:
+    """Inspect a hook without following links and reject unsafe replacement targets."""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None, None
+    if stat.S_ISLNK(info.st_mode):
+        return info, "symlink (including dangling symlinks)"
+    if not stat.S_ISREG(info.st_mode):
+        return info, "not a regular file"
+    if info.st_nlink > 1:
+        return info, "file has multiple hard links"
+    return info, None
+
+
+def _managed_hook_status(raw: bytes) -> str:
+    """Return intact, modified, or third-party using exact historical templates."""
+    marker = b"# Managed by Prompt-Recon"
+    if marker not in raw:
+        return "third-party"
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return "modified"
+    if "\r" in text or not text.endswith("\n"):
+        return "modified"
+    lines = text.splitlines()
+    if len(lines) == 5 and lines[0:2] == ["#!/bin/sh", "# Managed by Prompt-Recon"]:
+        digest_line = lines[2]
+        if digest_line.startswith("# Managed-SHA256: ") and len(digest_line) == 82:
+            body = "\n".join((lines[0], lines[1], lines[3], lines[4])) + "\n"
+            expected = hashlib.sha256(body.encode("utf-8")).hexdigest()
+            if digest_line == f"# Managed-SHA256: {expected}" and _valid_managed_commands(lines[3:]):
+                return "intact"
+    # Exact v1.1.0/v1.1.1 template; check argument parsing and prohibit chaining.
+    if len(lines) == 4 and lines[:2] == ["#!/bin/sh", "# Managed by Prompt-Recon"]:
+        if _valid_pythonpath_line(lines[2]) and _valid_exec_line(lines[3]):
+            return "intact"
+    # Exact v1.0.0 template. shlex parsing validates quoted arguments; no shell syntax.
+    if len(lines) == 5 and lines[:2] == ["#!/bin/sh", "# Managed by Prompt-Recon"]:
+        try:
+            assignment = shlex.split(lines[2], posix=True)
+            cd_args = shlex.split(lines[3], posix=True)
+            exec_args = shlex.split(lines[4], posix=True)
+        except ValueError:
+            return "modified"
+        if (
+            len(assignment) == 2 and assignment[0] == "export"
+            and assignment[1].startswith("PYTHONPATH=")
+            and assignment[1].endswith(":$PYTHONPATH")
+            and assignment[1].count(":$PYTHONPATH") == 1
+            and len(cd_args) == 2 and cd_args[0] == "cd"
+            and len(exec_args) == 4 and exec_args[0] == "exec"
+            and exec_args[2:] == ["-m", "promptrecon.hooks.pre_commit"]
+            and not any(token in text for token in (";", "&&", "||", "|", "`", "$(", ">", "<"))
+        ):
+            return "intact"
+    return "modified"
+
+
+def _valid_pythonpath_line(line: str) -> bool:
+    prefix = "export PYTHONPATH="
+    if not line.startswith(prefix):
+        return False
+    for suffix in ('"${PYTHONPATH:+:$PYTHONPATH}"', '"${PYTHONPATH:+;$PYTHONPATH}"'):
+        if line.endswith(suffix):
+            path_expr = line[len(prefix) : -len(suffix)]
+            try:
+                tokens = shlex.split(path_expr, posix=True)
+            except ValueError:
+                return False
+            return len(tokens) == 1 and shlex.quote(tokens[0]) == path_expr
+    return False
+
+
+def _valid_exec_line(line: str) -> bool:
+    try:
+        args = shlex.split(line, posix=True)
+    except ValueError:
+        return False
+    if len(args) != 4 or args[0] != "exec" or args[2:] != ["-m", "promptrecon.hooks.pre_commit"]:
+        return False
+    return line == f"exec {shlex.quote(args[1])} -m promptrecon.hooks.pre_commit"
+
+
+def _valid_managed_commands(lines: list[str]) -> bool:
+    return len(lines) == 2 and _valid_pythonpath_line(lines[0]) and _valid_exec_line(lines[1])
+
+
 def cmd_doctor(args: argparse.Namespace) -> int:
     target = Path(args.path)
     context = None
@@ -327,16 +416,22 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             print("[WARN] Pre-commit hook: cannot check outside a Git repository")
     else:
         hook = pre_commit_hook_path(repository_root)
-        if not hook.exists():
+        hook_info, unsafe = _hook_target_state(hook)
+        if unsafe:
+            print(f"[WARN] Pre-commit hook: unsafe hook target ({unsafe}) ({hook})")
+        elif hook_info is None:
             print(f"[WARN] Pre-commit hook: not installed ({hook})")
         else:
             try:
-                hook_content = hook.read_text(encoding="utf-8", errors="replace")
+                hook_content = hook.read_bytes()
             except OSError as exc:
                 print(f"[WARN] Pre-commit hook: cannot read {hook}: {exc}")
             else:
-                if "# Managed by Prompt-Recon" in hook_content:
+                status = _managed_hook_status(hook_content)
+                if status == "intact":
                     print(f"[OK] Pre-commit hook: managed by Prompt-Recon ({hook})")
+                elif status == "modified":
+                    print(f"[WARN] Pre-commit hook: managed hook modification or integrity mismatch ({hook})")
                 else:
                     print(f"[WARN] Pre-commit hook: third-party hook found ({hook})")
     return 2 if errors else 0
@@ -568,28 +663,78 @@ def cmd_hook(args: argparse.Namespace) -> int:
             return 1
         return 0
     if args.action == "uninstall":
-        if hook.exists() and marker in hook.read_text(encoding="utf-8", errors="replace"):
-            hook.unlink()
-            print(f"Removed {hook}")
-            return 0
+        info, unsafe = _hook_target_state(hook)
+        if unsafe:
+            raise ValueError(f"unsafe pre-commit hook target: {unsafe}")
+        if info is not None:
+            status = _managed_hook_status(hook.read_bytes())
+            if status == "intact":
+                hook.unlink()
+                print(f"Removed {hook}")
+                return 0
+            if status == "modified":
+                raise ValueError("managed pre-commit hook was modified or failed integrity verification; refusing to uninstall")
         raise ValueError("no Prompt-Recon managed hook is installed")
-    if hook.exists() and marker not in hook.read_text(encoding="utf-8", errors="replace") and not args.force:
+    info, unsafe = _hook_target_state(hook)
+    if unsafe:
+        raise ValueError(f"unsafe pre-commit hook target: {unsafe}")
+    hook_status = _managed_hook_status(hook.read_bytes()) if info is not None else None
+    if hook_status == "modified" and not args.force:
+        raise ValueError("managed pre-commit hook was modified or failed integrity verification; use --force to replace it")
+    if hook_status == "third-party" and not args.force:
         raise ValueError("an existing hook was not installed by Prompt-Recon; use --force only after backing it up")
+    if info is not None and args.force and hook_status != "intact":
+        backup = _backup_hook(hook, info)
+        print(f"Backed up existing hook to {backup}")
     package_root = Path(__file__).resolve().parent.parent
     python_path_expr = f'{shlex.quote(str(package_root))}"${{PYTHONPATH:+{os.pathsep}$PYTHONPATH}}"'
-    content = "\n".join(
-        (
-            "#!/bin/sh",
-            marker,
-            f"export PYTHONPATH={python_path_expr}",
-            f"exec {shlex.quote(sys.executable)} -m promptrecon.hooks.pre_commit",
-        )
-    ) + "\n"
+    body_lines = (
+        "#!/bin/sh",
+        marker,
+        f"export PYTHONPATH={python_path_expr}",
+        f"exec {shlex.quote(sys.executable)} -m promptrecon.hooks.pre_commit",
+    )
+    body = "\n".join(body_lines) + "\n"
+    digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
+    content = "\n".join((body_lines[0], body_lines[1], f"# Managed-SHA256: {digest}", *body_lines[2:])) + "\n"
     hook.parent.mkdir(parents=True, exist_ok=True)
-    hook.write_text(content, encoding="utf-8")
-    hook.chmod(hook.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    temporary_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", newline="\n", dir=hook.parent, prefix=f".{hook.name}.", delete=False) as handle:
+            temporary_path = Path(handle.name)
+            handle.write(content)
+            handle.flush()
+        os.chmod(temporary_path, 0o755)
+        os.replace(temporary_path, hook)
+    except BaseException:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
+        raise
     print(f"Installed {hook}")
     return 0
+
+
+def _backup_hook(hook: Path, original_stat: os.stat_result) -> Path:
+    data = hook.read_bytes()
+    mode = stat.S_IMODE(original_stat.st_mode)
+    index = 0
+    while True:
+        suffix = ".bak" if index == 0 else f".bak.{index}"
+        candidate = hook.with_name(hook.name + suffix)
+        try:
+            descriptor = os.open(candidate, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), mode)
+        except FileExistsError:
+            index += 1
+            continue
+        try:
+            with os.fdopen(descriptor, "wb") as handle:
+                handle.write(data)
+                handle.flush()
+            os.chmod(candidate, mode)
+        except BaseException:
+            candidate.unlink(missing_ok=True)
+            raise
+        return candidate
 
 
 def cmd_patch(args: argparse.Namespace) -> int:
