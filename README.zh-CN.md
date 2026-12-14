@@ -166,11 +166,13 @@ promptrecon patch settings.py --line 12 --env-var SERVICE_TOKEN
 promptrecon patch settings.py --line 12 --env-var SERVICE_TOKEN --apply
 ```
 
-写入前，`--apply` 会通过 `ast.parse` 和 `compile` 校验结果，并检查导入的作用域与顺序；遇到不安全的 `global os` 重新绑定时会拒绝修复。预览会隐藏行尾注释，实际写入会保留注释。程序会比较文件与预览时记录的 SHA-256；如果文件已变更则中止。需要时，修复器会在 shebang、编码声明、模块文档字符串和 `__future__` 导入之后安全插入模块级 `import os`。它以原子方式写入，同时保留文件权限和原有换行符。替换内容不会复制原始值。
+写入前，`--apply` 会通过 `ast.parse` 和 `compile` 校验结果，并检查导入的作用域与顺序；遇到不安全的 `global os` 重新绑定时会拒绝修复。作用域检查会检查函数、类和 lambda 定义在外层执行的表达式（包括默认值、装饰器、注解、基类和类关键字参数），但不会把嵌套主体归入外层作用域。预览会隐藏行尾注释，实际写入会保留注释。程序会比较文件与预览时记录的 SHA-256；如果文件已变更则中止。需要时，修复器会在 shebang、编码声明、模块文档字符串和 `__future__` 导入之后安全插入模块级 `import os`。它以原子方式写入，同时保留文件权限和原有换行符。替换内容不会复制原始值。
 
 ## Git Hooks
 
-`promptrecon hook install` 和 `uninstall` 会遵循 Git 配置的 `core.hooksPath`，也支持链接工作树中的 hooks 路径。共享 hook 会在运行时根据当前工作树解析扫描上下文。历史扫描也会跟踪移动到忽略路径的文件（例如 `old.py` 移至忽略的路径），避免因此漏掉此前可达的命中。
+`promptrecon hook install` 和 `uninstall` 会遵循 Git 配置的 `core.hooksPath`，也支持链接工作树中的 hooks 路径。托管 hook 会通过 SHA-256 摘要验证；已修改或不安全的 hook 会被保留，强制安装会先创建不覆盖旧文件的备份，再原子替换。符号链接、特殊文件和多硬链接文件会被拒绝。共享 hook 会在运行时根据当前工作树解析扫描上下文。历史扫描会跟踪重命名和合并提交（包括冲突解决），不会把删除提交归因为引入提交。
+
+Baseline 写入会拒绝符号链接和硬链接，但只读操作仍可检查符号链接路径。报告输出会保护项目保留路径，`scan.max_file_size` 上限为 1 GiB。详细诊断会说明配置来自 Git 索引、配置文件还是内置默认值。
 
 ## GitHub Actions 与 SARIF
 

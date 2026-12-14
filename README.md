@@ -166,11 +166,13 @@ promptrecon patch settings.py --line 12 --env-var SERVICE_TOKEN
 promptrecon patch settings.py --line 12 --env-var SERVICE_TOKEN --apply
 ```
 
-Before writing, `--apply` validates the result with `ast.parse` and `compile`, including safe import scope and ordering. It rejects unsafe `global os` rebinding. Previews redact trailing comments while the applied file preserves them. Apply checks the file's SHA-256 against the preview and aborts if it changed. When needed, the patcher inserts a module-level `import os` after a shebang, encoding declaration, module docstring, and any `__future__` imports. It writes atomically while preserving file permissions and existing line endings. The patcher does not copy the original value into the replacement.
+Before writing, `--apply` validates the result with `ast.parse` and `compile`, including safe import scope and ordering. It rejects unsafe `global os` rebinding. Scope checks inspect expressions evaluated by function, class, and lambda definitions—including defaults, decorators, annotations, bases, and class keywords—without treating nested bodies as enclosing-scope bindings. Previews redact trailing comments while the applied file preserves them. Apply checks the file's SHA-256 against the preview and aborts if it changed. When needed, the patcher inserts a module-level `import os` after a shebang, encoding declaration, module docstring, and any `__future__` imports. It writes atomically while preserving file permissions and existing line endings. The patcher does not copy the original value into the replacement.
 
 ## Git Hooks
 
-`promptrecon hook install` and `uninstall` resolve Git's configured `core.hooksPath`, including hooks stored for linked worktrees. A shared hook resolves its scan context from the active worktree at run time. History scanning also follows path moves such as `old.py` to an ignored path, so a previously reachable finding is not lost when its destination is ignored.
+`promptrecon hook install` and `uninstall` resolve Git's configured `core.hooksPath`, including hooks stored for linked worktrees. Managed hooks are checked against a SHA-256 digest; modified or unsafe hooks are preserved, and forced installs create non-clobbering backups before atomic replacement. Symlinks, special files, and multiply linked files are rejected. A shared hook resolves its scan context from the active worktree at run time. History scanning follows renames and merge commits, including conflict resolutions, without crediting deletions as introductions.
+
+Baseline writes reject symlinks and hardlinks, while read-only baseline operations can still inspect symlink paths. Report output protects reserved project files, and `scan.max_file_size` is limited to 1 GiB. Verbose diagnostics identify whether configuration came from the Git index, a file, or built-in defaults.
 
 ## GitHub Actions and SARIF
 

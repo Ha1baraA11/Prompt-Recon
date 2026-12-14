@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.1.2 - 2026-12-14
+
+- Hardened managed Git hook integrity checks with SHA-256 verification and compatibility for prior templates. Install and uninstall refuse modified or unsafe hooks; forced installs make non-clobbering permission-preserving backups and write atomically. Symlinks, dangling symlinks, directories, special files, and multiply linked files are rejected and reported by `doctor`.
+- Corrected Git history attribution for files introduced by merge commits, conflict resolutions, and merge renames by examining merge-parent diffs in topological order. Deletions are not treated as introductions, including in single-file history scans.
+- Protected baseline writes from symlinks, directories, special files, and hardlinks while keeping read-only baseline operations symlink-compatible. Report output cannot target reserved project files, `max_file_size` is capped at 1 GiB, and verbose diagnostics identify whether config came from the Git index, a file, or built-in defaults.
+- Hardened outer-scope AST checks: function, class, and lambda defaults, keyword defaults, decorators, annotations, bases, and class keywords are checked for `os` rebinding without attributing nested bodies to their enclosing scope.
+
 ## 1.1.1 - 2026-12-13
 
 - Kept first-time partial baseline updates scope-unbounded until a full-worktree update establishes scope and config metadata; preserved explicitly unverified entries during legacy baseline migration.

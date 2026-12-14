@@ -179,13 +179,40 @@ def _binds_os(node: ast.AST) -> bool:
     return False
 
 
+def _outer_scope_expressions(
+    node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef | ast.Lambda,
+) -> list[ast.expr]:
+    """Return expressions evaluated where a definition or lambda is created."""
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        args = node.args
+        expressions = [*node.decorator_list, *args.defaults]
+        expressions.extend(default for default in args.kw_defaults if default is not None)
+        expressions.extend(
+            argument.annotation
+            for argument in [*args.posonlyargs, *args.args, *args.kwonlyargs]
+            if argument.annotation is not None
+        )
+        if args.vararg is not None and args.vararg.annotation is not None:
+            expressions.append(args.vararg.annotation)
+        if args.kwarg is not None and args.kwarg.annotation is not None:
+            expressions.append(args.kwarg.annotation)
+        if node.returns is not None:
+            expressions.append(node.returns)
+        return expressions
+    if isinstance(node, ast.ClassDef):
+        return [*node.decorator_list, *node.bases, *(keyword.value for keyword in node.keywords)]
+    expressions = list(node.args.defaults)
+    expressions.extend(default for default in node.args.kw_defaults if default is not None)
+    return expressions
+
+
 def _scope_binds_os(scope: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef) -> bool:
     """Inspect one scope without attributing nested function/class bodies to it."""
     def visit(node: ast.AST) -> bool:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            return _binds_os(node)
+            return _binds_os(node) or any(visit(expr) for expr in _outer_scope_expressions(node))
         if isinstance(node, ast.Lambda):
-            return False
+            return any(visit(expr) for expr in _outer_scope_expressions(node))
         if _binds_os(node):
             return True
         return any(visit(child) for child in ast.iter_child_nodes(node))
@@ -196,11 +223,14 @@ def _scope_binds_os(scope: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef
 def _module_binds_os(tree: ast.Module, *, before_line: int | None) -> bool:
     """Find module bindings, including bindings nested in module control flow."""
     def visit(node: ast.AST) -> bool:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            return _binds_os(node)
-        if isinstance(node, ast.Lambda):
-            return False
         node_lineno = getattr(node, "lineno", None)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            binds_here = (
+                not isinstance(node, ast.Lambda)
+                and (before_line is None or node_lineno is None or node_lineno <= before_line)
+                and _binds_os(node)
+            )
+            return binds_here or any(visit(expr) for expr in _outer_scope_expressions(node))
         if before_line is not None and node_lineno is not None and node_lineno > before_line:
             return False
         # A conditional import is not a guaranteed import, but it still only

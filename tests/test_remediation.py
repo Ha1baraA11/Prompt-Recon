@@ -514,3 +514,52 @@ def test_apply_refuses_changed_file_identity_with_same_bytes(tmp_path: Path):
     with pytest.raises(ValueError, match="identity changed"):
         apply_python_patch(preview)
     assert path.read_bytes() == original
+
+
+@pytest.mark.parametrize(
+    "definition",
+    [
+        "def outer(value=(os := None)):\n    pass\n",
+        "def outer(*, value=(os := None)):\n    pass\n",
+        "@(os := (lambda function: function))\ndef outer():\n    pass\n",
+        "@(os := (lambda cls: cls))\nclass Outer:\n    pass\n",
+        "class Outer((os := object)):\n    pass\n",
+        "class Outer(metaclass=(os := type)):\n    pass\n",
+        "callback = lambda value=(os := None): value\n",
+    ],
+    ids=["default", "kw-default", "function-decorator", "class-decorator", "class-base", "class-keyword", "lambda-default"],
+)
+@pytest.mark.parametrize("enclosing_scope", [False, True], ids=["module", "function"])
+def test_outer_scope_definition_expressions_reject_os_rebinding(
+    tmp_path: Path, definition: str, enclosing_scope: bool
+):
+    content = definition + 'token = "fixture"\n'
+    if enclosing_scope:
+        content = "def enclosing():\n" + "".join(
+            "    " + line for line in content.splitlines(keepends=True)
+        )
+    path = tmp_path / "settings.py"
+    path.write_text(content, encoding="utf-8", newline="\n")  # promptrecon: allow
+    target_line = content.splitlines().index('    token = "fixture"' if enclosing_scope else 'token = "fixture"') + 1
+
+    with pytest.raises(ValueError, match="'os' is bound or deleted|module-level 'os'"):
+        plan_python_patch(path, line=target_line)
+
+
+def test_os_binding_in_unrelated_nested_function_body_allows_apply_and_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    path = tmp_path / "settings.py"
+    path.write_text(
+        'def unrelated():\n    import os\n'
+        'token = "fixture"\n',
+        encoding="utf-8",
+        newline="\n",
+    )  # promptrecon: allow
+    monkeypatch.setenv("SECURE_PROMPT_KEY", "from-environment")
+
+    preview = plan_python_patch(path, line=3)
+    apply_python_patch(preview)
+    namespace: dict[str, object] = {}
+    exec(compile(path.read_text(encoding="utf-8"), str(path), "exec"), namespace)
+    assert namespace["token"] == "from-environment"
