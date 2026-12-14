@@ -145,6 +145,22 @@ def test_clean_history_never_calls_git_log(tmp_path: Path, monkeypatch: pytest.M
     assert sum(_git_subcommand(call).startswith("log ") for call in run_calls) == 0
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows does not permit newline in filenames")
+def test_newline_named_clean_history_blob_is_batched_without_git_log(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    root = _repo(tmp_path)
+    (root / "clean\nname.txt").write_text("ordinary clean content\n", encoding="utf-8", newline="\n")
+    _commit(root, "add newline clean path")
+    run_calls, popen_calls = _spy_git(monkeypatch)
+    result = git_scanning.scan_history(root, _options(root), _rules(), _ignore())
+    assert not result.findings
+    assert sum(_git_subcommand(call).startswith("log ") for call in run_calls) == 0
+    checks = [call for call in run_calls if _git_subcommand(call).startswith("cat-file --batch-check=")]
+    assert len(checks) == 1
+    assert len(popen_calls) == 1
+
+
 def test_history_keeps_nonignored_name_after_move_to_ignored_path(tmp_path: Path):
     root = _repo(tmp_path)
     (root / "old.py").write_text(f"payload: {_secret()}\n", encoding="utf-8", newline="\n")
@@ -533,6 +549,43 @@ def test_context_resolves_nested_missing_targets_and_non_git_fallbacks(tmp_path:
     standalone.write_text("{}\n", encoding="utf-8", newline="\n")
     assert baseline_owner_root(standalone) == tmp_path.resolve()
 
+
+def test_context_resolves_linked_worktree_and_nested_git_roots(tmp_path: Path):
+    root = _repo(tmp_path)
+    (root / "tracked.txt").write_text("clean\n", encoding="utf-8", newline="\n")
+    _commit(root, "add tracked file")
+    linked = tmp_path / "linked-worktree"
+    _git(root, "worktree", "add", "-qb", "linked", str(linked))
+    linked_context = resolve_scan_context(linked / "tracked.txt", staged=True)
+    assert linked_context.project_root == linked.resolve()
+    assert linked_context.relative_target == "tracked.txt"
+
+    nested = root / "nested-repo"
+    nested.mkdir()
+    initialized = _REAL_RUN(
+        ["git", "init", "-q", "-b", "main"], cwd=nested,
+        env={**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull},
+        capture_output=True, check=False,
+    )
+    assert initialized.returncode == 0, initialized.stderr.decode("utf-8", errors="replace")
+    nested_target = nested / "deep" / "missing.txt"
+    nested_context = resolve_scan_context(nested_target, history=True)
+    assert nested_context.project_root == nested.resolve()
+    assert nested_context.relative_target == "deep/missing.txt"
+
+    if os.name != "nt":
+        other = _repo(tmp_path, "other-repo")
+        (other / "inner").mkdir()
+        (root / "src").symlink_to(other, target_is_directory=True)
+        in_repo_symlink = resolve_scan_context(root / "src" / "inner" / "x.txt", staged=True)
+        assert in_repo_symlink.project_root == root.resolve()
+        assert in_repo_symlink.relative_target == "src/inner/x.txt"
+        alias_root = tmp_path / "repo-alias"
+        alias_root.symlink_to(root, target_is_directory=True)
+        aliased = resolve_scan_context(alias_root / "src" / "inner" / "x.txt", history=True)
+        assert aliased.project_root == root.resolve()
+        assert aliased.relative_target == "src/inner/x.txt"
+
 def test_staged_missing_object_is_reported_as_error_and_cli_exits_two(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ):
@@ -754,6 +807,44 @@ def test_newline_filename_scans_staged_and_history_without_phantom_paths(tmp_pat
     assert history.scanned_files == 2
     assert len(history.findings) == 1
     assert history.findings[0].path == filename
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows does not permit newline in filenames")
+@pytest.mark.parametrize("filename", ["\nlead.txt", "tail\n", "a\n\nb.txt"])
+@pytest.mark.parametrize("deleted", [False, True])
+def test_history_preserves_newline_boundary_paths_for_full_and_targeted_scans(
+    tmp_path: Path, filename: str, deleted: bool
+):
+    root = _repo(tmp_path)
+    target = root / filename
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(f"payload: {_secret()}\n", encoding="utf-8", newline="\n")
+    _commit(root, "add newline path")
+    if deleted:
+        target.unlink()
+        _commit(root, "delete newline path")
+
+    full = git_scanning.scan_history(root, _options(root), _rules(), _ignore())
+    targeted = git_scanning.scan_history(root, _options(target), _rules(), _ignore())
+    assert [finding.path for finding in full.findings] == [filename]
+    assert [finding.path for finding in targeted.findings] == [filename]
+    assert full.findings[0].fingerprint == targeted.findings[0].fingerprint
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows does not permit newline in filenames")
+def test_history_keeps_coexisting_truncated_and_exact_newline_paths(tmp_path: Path):
+    root = _repo(tmp_path)
+    names = ("tail", "tail\n", "bad", "bad\nname.txt")
+    for name in names:
+        (root / name).write_text(f"payload: {_secret()}\n", encoding="utf-8", newline="\n")
+    _commit(root, "add similar paths")
+    result = git_scanning.scan_history(root, _options(root), _rules(), _ignore())
+    assert set(finding.path for finding in result.findings) == set(names)
+    assert len(result.findings) == len(names)
+    repeat = git_scanning.scan_history(root, _options(root), _rules(), _ignore())
+    assert {finding.path: finding.fingerprint for finding in result.findings} == {
+        finding.path: finding.fingerprint for finding in repeat.findings
+    }
 
 
 def test_history_ref_is_unambiguous_when_it_matches_a_path(tmp_path: Path):

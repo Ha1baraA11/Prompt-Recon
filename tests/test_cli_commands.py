@@ -204,6 +204,52 @@ def test_cli_staged_and_history_ignore_worktree_symlink_at_target(tmp_path: Path
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Windows symlink creation may require elevated privileges")
+@pytest.mark.parametrize("destination", ["other-repo", "same-repo", "outside", "missing"])
+def test_cli_git_modes_keep_lexical_scope_through_intermediate_symlinks(
+    tmp_path: Path, destination: str
+):
+    repository = tmp_path / "repoA"
+    _init_git_repo(repository)
+    environment = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull}
+    subprocess.run(["git", "config", "user.name", "Prompt Recon Test"], cwd=repository, check=True, env=environment)
+    subprocess.run(["git", "config", "user.email", "promptrecon@example.invalid"], cwd=repository, check=True, env=environment)
+    source = repository / "src" / "inner" / "x.txt"
+    source.parent.mkdir(parents=True)
+    source.write_text("ordinary\n", encoding="utf-8", newline="\n")
+    subprocess.run(["git", "add", "-A"], cwd=repository, check=True, env=environment)
+    subprocess.run(["git", "commit", "-qm", "initial"], cwd=repository, check=True, env=environment)
+    source.write_text("marker LOWMARK-" + "A" * 8 + "\n", encoding="utf-8", newline="\n")
+    subprocess.run(["git", "add", "src/inner/x.txt"], cwd=repository, check=True, env=environment)
+    subprocess.run(["git", "commit", "-qm", "add marker"], cwd=repository, check=True, env=environment)
+    source.write_text("marker LOWMARK-" + "A" * 8 + " changed\n", encoding="utf-8", newline="\n")
+    subprocess.run(["git", "add", "src/inner/x.txt"], cwd=repository, check=True, env=environment)
+
+    other_repo = tmp_path / "repoB"
+    _init_git_repo(other_repo)
+    same_repo = repository / "other"
+    outside = tmp_path / "external"
+    for directory in (same_repo, outside, other_repo):
+        (directory / "inner").mkdir(parents=True, exist_ok=True)
+    targets = {
+        "other-repo": other_repo,
+        "same-repo": same_repo,
+        "outside": outside,
+        "missing": tmp_path / "does-not-exist",
+    }
+    shutil.rmtree(repository / "src")
+    (repository / "src").symlink_to(targets[destination], target_is_directory=True)
+    target = repository / "src" / "inner" / "x.txt"
+    config = _severity_config(repository)
+    for mode in ("--staged", "--history"):
+        result = _run(
+            "scan", str(target), mode, "--config", str(config), "--format", "json", "--output", "-",
+            cwd=repository,
+        )
+        assert result.returncode == 1, result.stderr + result.stdout
+        assert [item["path"] for item in json.loads(result.stdout)["findings"]] == ["src/inner/x.txt"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows symlink creation may require elevated privileges")
 @pytest.mark.parametrize("dangling", [False, True])
 def test_cli_refuses_live_and_dangling_report_symlinks(tmp_path: Path, dangling: bool):
     project = tmp_path / "project"

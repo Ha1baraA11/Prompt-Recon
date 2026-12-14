@@ -23,21 +23,48 @@ class GitError(RuntimeError):
 def _resolve_target_scope(repo: Path, options: ScanOptions) -> tuple[str | None, bool]:
     resolved_repo = repo.resolve()
     lexical_target = Path(os.path.abspath(options.root))
-    base = next(
-        (candidate for candidate in (lexical_target, *lexical_target.parents)
-         if candidate.is_dir() and not candidate.is_symlink() and candidate.resolve() == resolved_repo),
-        None,
-    )
+    base = _lexical_git_base(lexical_target, resolved_repo)
     if base is None:
-        try:
-            rel = lexical_target.relative_to(resolved_repo).as_posix()
-        except ValueError as exc:
-            raise ValueError(f"scan target is outside Git repository: {options.root}") from exc
-    elif lexical_target == base:
+        raise ValueError(f"scan target is outside Git repository: {options.root}")
+    if lexical_target == base:
         return None, False
-    else:
-        rel = lexical_target.relative_to(base).as_posix()
+    rel = lexical_target.relative_to(base).as_posix()
     return rel, False
+
+
+def _safe_lexical_prefixes(lexical_target: Path) -> list[Path]:
+    """Collect existing directory prefixes without crossing symlinks inside a Git repo."""
+    prefixes = list(reversed((lexical_target, *lexical_target.parents)))
+    in_git_repo = False
+    safe_prefixes: list[Path] = []
+    for prefix in prefixes:
+        if prefix.is_symlink() and in_git_repo:
+            break
+        if not prefix.exists():
+            break
+        if prefix.is_dir():
+            safe_prefixes.append(prefix)
+            if (prefix / ".git").exists():
+                in_git_repo = True
+    return safe_prefixes
+
+
+def _lexical_git_base(lexical_target: Path, resolved_repo: Path) -> Path | None:
+    """Find the lexical spelling of a repository root without crossing its symlinks."""
+    safe_prefixes = _safe_lexical_prefixes(lexical_target)
+    return next((prefix for prefix in reversed(safe_prefixes) if prefix.resolve() == resolved_repo), None)
+
+
+def resolve_lexical_git_target(lexical_target: Path) -> tuple[Path, Path]:
+    """Resolve a lexical target to its Git root and safe lexical root prefix."""
+    safe_prefixes = _safe_lexical_prefixes(lexical_target)
+    if not safe_prefixes:
+        raise GitError("cannot resolve Git root for scan target")
+    root = repo_root(safe_prefixes[-1].resolve()).resolve()
+    base = next((prefix for prefix in reversed(safe_prefixes) if prefix.resolve() == root), None)
+    if base is None:
+        raise GitError("scan target is outside Git repository")
+    return root, base
 
 
 def _validate_history_ref(root: Path, ref: str) -> str:
@@ -277,6 +304,16 @@ def _find_object_history(root: Path, object_id: str, ref: str) -> tuple[str | No
     # records remain newline-delimited, so recognize their explicit sentinel
     # wherever it appears in a field (Git may prefix it with a newline).
     for field in output.split(b"\0"):
+        if pending_metadata:
+            # The path immediately following raw metadata is NUL-delimited and
+            # must be consumed byte-for-byte, including leading/trailing LF.
+            if len(pending_metadata) >= 5 and current_commit is not None:
+                new_oid = pending_metadata[3].decode("ascii", errors="replace")
+                if new_oid == object_id:
+                    path = field.decode("utf-8", errors="surrogateescape")
+                    path_commits.setdefault(path, current_commit)
+            pending_metadata = []
+            continue
         sentinel = field.rfind(b"\x01")
         if sentinel >= 0:
             sha = field[sentinel + 1 :].strip().decode("ascii", errors="replace")
@@ -289,15 +326,6 @@ def _find_object_history(root: Path, object_id: str, ref: str) -> tuple[str | No
         field = field.strip(b"\n")
         if field.startswith(b":"):
             pending_metadata = field.split()
-            continue
-        if pending_metadata:
-            # :oldmode newmode oldoid newoid status path
-            if len(pending_metadata) >= 5 and current_commit is not None:
-                new_oid = pending_metadata[3].decode("ascii", errors="replace")
-                if new_oid == object_id:
-                    path = field.decode("utf-8", errors="surrogateescape")
-                    path_commits.setdefault(path, current_commit)
-            pending_metadata = []
 
     return first_commit, path_commits
 
@@ -547,40 +575,30 @@ def scan_history(
     target_is_file = _validate_history_target(root, options, target_rel, ref)
     result = ScanResult()
     scanned_paths: set[str] = set()
-    non_ignored_paths: dict[str, list[str]] = {}
-    ignored_paths: dict[str, list[str]] = {}
     tip_non_ignored_paths: dict[str, list[str]] = {}
     tip_ignored_paths: dict[str, list[str]] = {}
     seen_pairs: set[tuple[str, str]] = set()
     reachable_oids: set[str] = set()
+    candidate_oids: dict[str, None] = {}
+    hint_non_ignored_paths: dict[str, list[str]] = {}
+    hint_ignored_paths: dict[str, list[str]] = {}
 
     rev_list_args = ["rev-list", "--objects", "--all" if ref == "--all" else validated_ref, "--"]
     if target_rel is not None:
         rev_list_args.append(target_rel)
     rev_list_text = _git(root, *rev_list_args).decode("utf-8", errors="surrogateescape")
-    parsed_objects: list[tuple[str, str]] = []
-    last_has_path = False
     for line in rev_list_text.split("\n"):
         if not line:
             continue
         oid, separator, path = line.partition(" ")
-        is_oid = len(oid) in (40, 64) and all(char in "0123456789abcdefABCDEF" for char in oid)
-        if is_oid and separator:
-            parsed_objects.append((oid, path))
-            last_has_path = bool(path)
-        elif is_oid and not separator:
-            last_has_path = False
-        elif last_has_path and parsed_objects:
-            prior_oid, prior_path = parsed_objects[-1]
-            parsed_objects[-1] = (prior_oid, prior_path + "\n" + line)
-    for object_id, path in parsed_objects:
-        if not path:
-            continue
-        reachable_oids.add(object_id)
-        _record_object_path(
-            non_ignored_paths, ignored_paths, seen_pairs, ignore_spec, object_id, path,
-            target_rel, target_is_file,
-        )
+        if len(oid) in (40, 64) and all(char in "0123456789abcdefABCDEF" for char in oid):
+            candidate_oids.setdefault(oid, None)
+            if separator and path and _path_in_scope(path, target_rel, target_is_file):
+                _record_object_path(
+                    hint_non_ignored_paths, hint_ignored_paths, seen_pairs, ignore_spec, oid, path,
+                    target_rel, target_is_file,
+                )
+    reachable_oids.update(candidate_oids)
 
     if reachable_oids:
         tip_seen_pairs: set[tuple[str, str]] = set()
@@ -595,18 +613,7 @@ def scan_history(
             target_rel,
             target_is_file,
         )
-    # Keep rev-list's line-oriented names as hints. Tip trees and later raw
-    # logs carry authoritative NUL-delimited names for secret-hit blobs.
-    for source, destination in (
-        (tip_non_ignored_paths, non_ignored_paths),
-        (tip_ignored_paths, ignored_paths),
-    ):
-        for object_id, object_paths in source.items():
-            current = destination.setdefault(object_id, [])
-            for path in object_paths:
-                if path not in current:
-                    current.append(path)
-    all_object_ids = dict.fromkeys((*non_ignored_paths, *ignored_paths))
+    all_object_ids = candidate_oids
     if not all_object_ids:
         return result
 
@@ -630,18 +637,18 @@ def scan_history(
         except ValueError:
             continue
         if object_size > options.max_file_size:
-            count = len(non_ignored_paths.get(object_id, ()))
-            result.skipped_files += count + len(ignored_paths.get(object_id, ()))
-            result.unverified_files += count
+            count = len(tip_non_ignored_paths.get(object_id, ())) or len(hint_non_ignored_paths.get(object_id, ()))
+            ignored_count = len(tip_ignored_paths.get(object_id, ())) or len(hint_ignored_paths.get(object_id, ()))
+            result.skipped_files += count + ignored_count or 1
+            result.unverified_files += count or (0 if ignored_count else 1)
             continue
-        if object_id in all_object_ids:
-            eligible_oids.append(object_id)
+        eligible_oids.append(object_id)
 
     def scan_history_blob(_index: int, object_id: str, object_type: str, _size: int, raw: bytes) -> None:
-        known_non_ignored = non_ignored_paths.get(object_id, [])
-        known_ignored = ignored_paths.get(object_id, [])
-        if not known_non_ignored and not known_ignored:
+        if object_id not in reachable_oids:
             raise GitError(f"git cat-file returned an unknown object: {object_id}")
+        known_non_ignored = tip_non_ignored_paths.get(object_id) or hint_non_ignored_paths.get(object_id, [])
+        known_ignored = tip_ignored_paths.get(object_id) or hint_ignored_paths.get(object_id, [])
         if object_type != "blob":
             return
         if not is_scannable_bytes(raw, options.max_file_size):
@@ -658,7 +665,10 @@ def scan_history(
                         scanned_paths.add(path)
                         result.scanned_paths.append(path)
             else:
-                result.skipped_files += len(known_ignored)
+                if known_ignored:
+                    result.skipped_files += len(known_ignored)
+                else:
+                    result.scanned_files += 1
             return
         first_commit, path_commits = _find_object_history(root, object_id, "--all" if ref == "--all" else validated_ref)
         all_paths = list(tip_non_ignored_paths.get(object_id, []))
@@ -669,8 +679,8 @@ def scan_history(
                 and path not in all_paths
             ):
                 all_paths.append(path)
-        if not all_paths:
-            all_paths = list(known_non_ignored)
+        if not path_commits and not tip_non_ignored_paths.get(object_id) and not tip_ignored_paths.get(object_id):
+            all_paths = list(hint_non_ignored_paths.get(object_id, []))
         if not all_paths:
             result.skipped_files += len(known_ignored)
             return

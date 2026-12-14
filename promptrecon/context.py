@@ -6,7 +6,7 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
-from .git import GitError, repo_root
+from .git import GitError, repo_root, resolve_lexical_git_target
 
 
 @dataclass(frozen=True)
@@ -50,10 +50,17 @@ def resolve_scan_context(
         start_dir = ancestor.resolve()
 
     project_root: Path | None = None
-    try:
-        project_root = repo_root(start_dir).resolve()
-    except (GitError, FileNotFoundError):
-        pass
+    lexical_base: Path | None = None
+    if git_mode:
+        try:
+            project_root, lexical_base = resolve_lexical_git_target(lexical_target)
+        except (GitError, FileNotFoundError):
+            pass
+    else:
+        try:
+            project_root = repo_root(start_dir).resolve()
+        except (GitError, FileNotFoundError):
+            pass
 
     ancestors = (start_dir, *start_dir.parents)
     if project_root is None:
@@ -67,21 +74,16 @@ def resolve_scan_context(
             raise ValueError(f"scan target does not exist: {target}")
         project_root = start_dir
 
+    # Preserve the historical non-Git fallback for partial-scope commands.
+    # Git targets use the lexical Git anchor above; this branch applies only
+    # when no repository root could be resolved.
+    if git_mode and lexical_base is None and (lexical_target == project_root or project_root in lexical_target.parents):
+        lexical_base = project_root
+
     if git_mode:
-        # Account for canonical aliases such as macOS /var -> /private/var,
-        # without resolving the leaf or any path inside the worktree.
-        base = next(
-            (candidate for candidate in (lexical_target, *lexical_target.parents)
-             if candidate.is_dir() and not candidate.is_symlink() and candidate.resolve() == project_root),
-            None,
-        )
-        if base is None:
-            try:
-                relative_target = lexical_target.relative_to(project_root).as_posix()
-            except ValueError as exc:
-                raise ValueError(f"scan target is outside project root: {target}") from exc
-        else:
-            relative_target = "." if lexical_target == base else lexical_target.relative_to(base).as_posix()
+        if lexical_base is None:
+            raise ValueError(f"scan target is outside project root: {target}")
+        relative_target = "." if lexical_target == lexical_base else lexical_target.relative_to(lexical_base).as_posix()
         resolved_target = project_root if relative_target == "." else project_root / relative_target
     else:
         try:
