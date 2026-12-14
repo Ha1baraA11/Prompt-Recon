@@ -859,7 +859,7 @@ def test_baseline_writer_refuses_unsafe_targets_for_all_write_actions(
         write_baseline_entries(target, ["a" * 64], force=force)
 
     if kind == "live-symlink":
-        assert target.is_symlink() and target.readlink() == outside
+        assert target.is_symlink() and target.resolve() == outside.resolve()
         assert outside.read_text(encoding="utf-8") == "preserve this file\n"
     elif kind == "dangling-symlink":
         assert target.is_symlink()
