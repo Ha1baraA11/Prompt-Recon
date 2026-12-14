@@ -2,6 +2,7 @@
 
 ## 1.1.1 - 2026-12-13
 
+- Preserved exact Git-history paths containing leading or trailing newlines through NUL-delimited output, resolved nested worktree symlinks from the correct project root, and kept every partial-update addition unverified until a full-scope scan observes it.
 - Normalized UTF-8 BOM and LF/CRLF/CR line endings before scanning so line-anchored rules (including `env_secret`), allowlist comments, line numbers, and fingerprints stay consistent across platforms and scan sources, and tightened inline `promptrecon: allow` / `promptrecon: allow-next-line` directives to require token boundaries without cross-line or prefix bleed.
 - Enforced strict input validation for explicit `--config` and scan `--baseline` paths (failing with exit code 2 when missing) and rejected custom `[[rule]]` IDs that collide with built-in rule IDs.
 - Hardened Python AST remediation to split strictly on Python physical line terminators (`\r\n`, `\n`, `\r`), preserve UTF-8 BOMs, detect `os` shadowing across `match`/`case` bindings (`MatchAs`, `MatchStar`, `MatchMapping`), multi-alias imports, and AST nodes without `lineno`, verify pre/post-patch AST semantics (using `ast.parse` for Python 3.15 compatibility), and refuse `--apply` on symlinks, multi-hardlink files, or changed file identities.

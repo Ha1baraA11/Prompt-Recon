@@ -460,10 +460,7 @@ def cmd_baseline(args: argparse.Namespace) -> int:
             entries = existing.entries | diff.added
             saved_scope = existing.scope if existing.scope is not None else current_scope
             saved_config_fingerprint = existing.config_fingerprint
-            if diff.added and (config_mismatch or missing_config or unverified_scan or (existing.scope is not None and existing.scope.type != current_scope.type)):
-                saved_unverified_entries = existing.unverified_entries | diff.added
-            else:
-                saved_unverified_entries = existing.unverified_entries
+            saved_unverified_entries = existing.unverified_entries | diff.added
             write_baseline_entries(
                 baseline_path, entries, force=True, scope=saved_scope,
                 config_fingerprint=saved_config_fingerprint, unverified_entries=saved_unverified_entries,

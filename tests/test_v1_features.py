@@ -637,6 +637,98 @@ def _write_test_secret(path: Path, value: str = "sample-secret-value-1234") -> N
     path.write_text(f'api_key = "{value}"\n', encoding="utf-8")
 
 
+def test_ignored_single_file_update_stays_unverified_until_full_scan(tmp_path: Path):
+    project = tmp_path / "project"
+    project.mkdir()
+    ignored = project / "ignored.py"
+    _write_test_secret(ignored)
+    (project / ".gitignore").write_text("ignored.py\n", encoding="utf-8", newline="\n")
+    baseline_path = project / ".promptrecon.baseline.json"
+    assert _baseline_command("create", project, baseline_path).returncode == 0
+    assert json.loads(baseline_path.read_text(encoding="utf-8"))["entries"] == []
+
+    partial = _baseline_command("update", ignored, baseline_path)
+    payload = json.loads(baseline_path.read_text(encoding="utf-8"))
+    assert partial.returncode == 0
+    assert len(payload["entries"]) == 1
+    assert payload["unverified_entries"] == payload["entries"]
+    for action in ("audit", "diff"):
+        result = _baseline_command(action, project, baseline_path)
+        assert "unverified=1" in result.stdout
+        assert "stale=1" not in result.stdout
+    assert _baseline_command("prune", project, baseline_path).returncode == 2
+    assert _baseline_command("update", project, baseline_path).returncode == 0
+    assert json.loads(baseline_path.read_text(encoding="utf-8"))["unverified_entries"] == payload["entries"]
+
+    (project / ".gitignore").unlink()
+    promoted = _baseline_command("update", project, baseline_path)
+    assert promoted.returncode == 0
+    assert "unverified=0" in promoted.stdout
+    assert "unverified_entries" not in json.loads(baseline_path.read_text(encoding="utf-8"))
+    ignored.unlink()
+    stale = _baseline_command("audit", project, baseline_path)
+    assert "stale=1" in stale.stdout
+    pruned = _baseline_command("prune", project, baseline_path)
+    assert pruned.returncode == 0
+    assert json.loads(baseline_path.read_text(encoding="utf-8"))["entries"] == []
+
+
+def test_partial_updates_keep_additions_unverified_until_full_scan_then_prune(tmp_path: Path):
+    project = tmp_path / "project"
+    nested = project / "nested"
+    nested.mkdir(parents=True)
+    baseline_path = project / ".promptrecon.baseline.json"
+    assert _baseline_command("create", project, baseline_path).returncode == 0
+    first = project / "first.py"
+    _write_test_secret(first, "first-partial-secret-value-1234")
+    single_update = _baseline_command("update", first, baseline_path)
+    after_single = json.loads(baseline_path.read_text(encoding="utf-8"))
+    assert single_update.returncode == 0
+    assert after_single["unverified_entries"] == after_single["entries"]
+
+    second = nested / "second.py"
+    _write_test_secret(second, "second-partial-secret-value-5678")
+    subdir_update = _baseline_command("update", nested, baseline_path)
+    after_subdir = json.loads(baseline_path.read_text(encoding="utf-8"))
+    assert subdir_update.returncode == 0
+    assert set(after_single["unverified_entries"]) < set(after_subdir["unverified_entries"])
+    assert set(after_subdir["unverified_entries"]) == set(after_subdir["entries"])
+
+    full_update = _baseline_command("update", project, baseline_path)
+    assert full_update.returncode == 0
+    assert "unverified_entries" not in json.loads(baseline_path.read_text(encoding="utf-8"))
+    first.unlink()
+    assert "stale=1" in _baseline_command("audit", project, baseline_path).stdout
+    assert _baseline_command("prune", project, baseline_path).returncode == 0
+    final_entries = json.loads(baseline_path.read_text(encoding="utf-8"))["entries"]
+    assert len(final_entries) == 1
+
+
+def test_full_update_prunes_verified_deletion_but_preserves_ignored_unverified(tmp_path: Path):
+    project = tmp_path / "project"
+    project.mkdir()
+    normal = project / "normal.py"
+    _write_test_secret(normal, "normal-secret-value-9876")
+    (project / ".gitignore").write_text("ignored.py\n", encoding="utf-8", newline="\n")
+    baseline_path = project / ".promptrecon.baseline.json"
+    assert _baseline_command("create", project, baseline_path).returncode == 0
+
+    ignored = project / "ignored.py"
+    _write_test_secret(ignored, "ignored-secret-value-5432")
+    assert _baseline_command("update", ignored, baseline_path).returncode == 0
+    protected = set(json.loads(baseline_path.read_text(encoding="utf-8"))["unverified_entries"])
+    assert len(protected) == 1
+
+    normal.unlink()
+    updated = _baseline_command("update", project, baseline_path)
+    payload = json.loads(baseline_path.read_text(encoding="utf-8"))
+    assert updated.returncode == 0
+    assert "removed/stale=1, unverified=1" in updated.stdout
+    assert set(payload["entries"]) == protected
+    assert set(payload["unverified_entries"]) == protected
+    assert _baseline_command("prune", project, baseline_path).returncode == 2
+
+
 def test_baseline_create_update_audit_unchanged_target_keeps_fingerprint(tmp_path: Path):
     target = tmp_path / "sample"
     target.mkdir()

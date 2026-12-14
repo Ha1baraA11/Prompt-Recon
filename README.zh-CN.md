@@ -114,7 +114,7 @@ promptrecon baseline diff .
 - `prune` 移除过期条目，同时让新发现的命中继续保持未纳入 baseline。
 - `diff` 报告有效、过期和新增指纹的差异，不会修改 baseline。
 
-Baseline v2 会记录扫描范围，并兼容读取没有范围元数据的 v1 文件。可选的 `unverified_entries` 列表会在配置变更后持续保护无法安全验证的指纹。`prune` 需要完整工作树扫描；子目录、暂存区、历史、单文件等部分范围扫描，或存在未验证条目时都会被拒绝。部分范围的 `update` 会保留范围外条目；`audit` 与 `diff` 共享一致的 active、stale、unverified、out_of_scope 和 new 分类逻辑。
+Baseline v2 会记录扫描范围，并兼容读取没有范围元数据的 v1 文件。可选的 `unverified_entries` 列表会在配置变更或部分扫描后持续保护无法安全验证的指纹。部分范围 `update` 新增的每条命中都会保持未验证状态，直到完整范围扫描实际观察到它；后续部分更新也会保留已有未验证条目。`prune` 需要完整工作树扫描；子目录、暂存区、历史、单文件等部分范围扫描，或存在未验证条目时都会被拒绝。部分范围的 `update` 会保留范围外条目；`audit` 与 `diff` 共享一致的 active、stale、unverified、out_of_scope 和 new 分类逻辑。
 
 默认文件是 `.promptrecon.baseline.json`；可用 `--baseline path/to/baseline.json` 指定其他路径。显式指定的配置或 baseline 文件必须存在且有效；路径缺失会作为输入错误报告，不会静默回退到默认值。Baseline v2 还会记录有效配置和 ignore 文件的指纹。如果该指纹缺失或不匹配，或者存在无法验证的超大文件，`prune` 会被阻止。Baseline 命令也可以通过 `--staged` 或 `--history --ref main` 扫描暂存内容或 Git 历史。暂存扫描未指定 `--config` 时，会从 Git 索引读取 `.promptrecon.toml`、`.gitignore` 和 `.promptignore`，未暂存的文件改动不会影响暂存扫描结果。扫描会统一处理 UTF-8 BOM 和 LF、CRLF、CR 换行，使匹配、允许列表、行号和指纹保持一致。
 
