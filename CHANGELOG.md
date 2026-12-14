@@ -2,6 +2,7 @@
 
 ## 1.1.1 - 2026-12-13
 
+- Kept first-time partial baseline updates scope-unbounded until a full-worktree update establishes scope and config metadata; preserved explicitly unverified entries during legacy baseline migration.
 - Preserved exact Git-history paths containing leading or trailing newlines through NUL-delimited output, resolved nested worktree symlinks from the correct project root, and kept every partial-update addition unverified until a full-scope scan observes it.
 - Normalized UTF-8 BOM and LF/CRLF/CR line endings before scanning so line-anchored rules (including `env_secret`), allowlist comments, line numbers, and fingerprints stay consistent across platforms and scan sources, and tightened inline `promptrecon: allow` / `promptrecon: allow-next-line` directives to require token boundaries without cross-line or prefix bleed.
 - Enforced strict input validation for explicit `--config` and scan `--baseline` paths (failing with exit code 2 when missing) and rejected custom `[[rule]]` IDs that collide with built-in rule IDs.

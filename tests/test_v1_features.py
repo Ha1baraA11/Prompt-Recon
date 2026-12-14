@@ -1372,3 +1372,260 @@ def test_scan_worktree_prunes_ignored_directories(tmp_path: Path, monkeypatch: p
     )
     assert not checked_ignored_paths
     assert not result.findings
+
+
+def _isolate_baseline_git(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+
+def _baseline_git(path: Path, *args: str) -> None:
+    subprocess.run(
+        ["git", "-c", "core.fsmonitor=false", *args],
+        cwd=path,
+        env={**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"},
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+
+@pytest.mark.parametrize("partial_source", ["single-file", "subdirectory", "staged", "history"])
+def test_uninitialized_partial_update_can_be_upgraded_by_full_update(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, partial_source: str
+):
+    project = tmp_path / "project"
+    nested = project / "nested"
+    nested.mkdir(parents=True)
+    source = nested / "partial.py"
+    _write_test_secret(source)
+    baseline_path = project / ".promptrecon.baseline.json"
+    _isolate_baseline_git(monkeypatch)
+    _baseline_git(project, "init", "-q")
+    options: tuple[str, ...] = ()
+    cwd = None
+    if partial_source in {"staged", "history"}:
+        if partial_source == "staged":
+            _baseline_git(project, "add", "nested/partial.py")
+            options = ("--staged",)
+            cwd = project
+        else:
+            _baseline_git(project, "add", "nested/partial.py")
+            _baseline_git(project, "-c", "user.name=Prompt Recon", "-c", "user.email=promptrecon@example.invalid", "commit", "-qm", "fixture")
+            options = ("--history",)
+            cwd = project
+    elif partial_source == "single-file":
+        source = nested / "partial.py"
+    else:
+        source = nested
+
+    partial = _baseline_command("update", source, baseline_path, *options, cwd=cwd)
+    assert partial.returncode == 0, partial.stderr
+    first_payload = json.loads(baseline_path.read_text(encoding="utf-8"))
+    assert "scope" not in first_payload
+    assert first_payload.get("config_fingerprint") is None
+
+    full = _baseline_command("update", project, baseline_path, cwd=cwd)
+    assert full.returncode == 0, full.stderr
+    upgraded = json.loads(baseline_path.read_text(encoding="utf-8"))
+    assert upgraded["scope"] == {"type": "worktree", "target": "."}
+    assert upgraded["config_fingerprint"]
+    assert "unverified_entries" not in upgraded
+
+    stable_entries = set(upgraded["entries"])
+    stable_config = upgraded["config_fingerprint"]
+    for action in ("update", "audit", "diff", "update"):
+        result = _baseline_command(action, project, baseline_path, cwd=cwd)
+        assert result.returncode == 0, result.stderr
+        current = json.loads(baseline_path.read_text(encoding="utf-8"))
+        assert set(current["entries"]) == stable_entries
+        assert "unverified_entries" not in current
+        assert current["scope"] == {"type": "worktree", "target": "."}
+        assert current["config_fingerprint"] == stable_config
+
+
+def test_partial_unverified_entry_survives_full_migration_until_observed_then_prunes(
+    tmp_path: Path, capsys, monkeypatch: pytest.MonkeyPatch
+):
+    project = tmp_path / "project"
+    nested = project / "nested"
+    nested.mkdir(parents=True)
+    hidden = nested / "hidden.py"
+    _write_test_secret(hidden)
+    baseline_path = project / ".promptrecon.baseline.json"
+    _isolate_baseline_git(monkeypatch)
+    _baseline_git(project, "init", "-q")
+
+    partial_args = cli_module.build_parser().parse_args(
+        ["baseline", "update", str(nested), "--baseline", str(baseline_path)]
+    )
+    assert cli_module.cmd_baseline(partial_args) == 0
+    protected = set(json.loads(baseline_path.read_text(encoding="utf-8"))["unverified_entries"])
+    assert len(protected) == 1
+    assert cli_module.cmd_baseline(partial_args) == 0
+    capsys.readouterr()
+    assert set(json.loads(baseline_path.read_text(encoding="utf-8"))["unverified_entries"]) == protected
+
+    ignore_path = project / ".promptignore"
+    ignore_path.write_text("nested/hidden.py\n", encoding="utf-8", newline="\n")
+    full_args = cli_module.build_parser().parse_args(
+        ["baseline", "update", str(project), "--baseline", str(baseline_path)]
+    )
+    assert cli_module.cmd_baseline(full_args) == 0
+    migrated = json.loads(baseline_path.read_text(encoding="utf-8"))
+    assert protected <= set(migrated["entries"])
+    assert protected <= set(migrated["unverified_entries"])
+    for action in ("update", "audit", "diff", "update"):
+        args = cli_module.build_parser().parse_args(
+            ["baseline", action, str(project), "--baseline", str(baseline_path)]
+        )
+        assert cli_module.cmd_baseline(args) == 0
+        assert protected <= set(json.loads(baseline_path.read_text(encoding="utf-8"))["unverified_entries"])
+    prune_args = cli_module.build_parser().parse_args(
+        ["baseline", "prune", str(project), "--baseline", str(baseline_path)]
+    )
+    with pytest.raises(ValueError, match="configuration changed or files could not be verified"):
+        cli_module.cmd_baseline(prune_args)
+
+    ignore_path.unlink()
+    assert cli_module.cmd_baseline(full_args) == 0
+    promoted = json.loads(baseline_path.read_text(encoding="utf-8"))
+    assert protected <= set(promoted["entries"])
+    assert not (protected & set(promoted.get("unverified_entries", [])))
+    hidden.unlink()
+    audit_args = cli_module.build_parser().parse_args(
+        ["baseline", "audit", str(project), "--baseline", str(baseline_path)]
+    )
+    assert cli_module.cmd_baseline(audit_args) == 0
+    assert "stale=1" in capsys.readouterr().out
+    assert cli_module.cmd_baseline(prune_args) == 0
+    capsys.readouterr()
+
+
+@pytest.mark.parametrize("legacy_version", [1, 2], ids=["legacy-v1", "legacy-v2"])
+def test_legacy_migration_preserves_explicitly_unverified_entries(
+    tmp_path: Path, legacy_version: int, capsys
+):
+    project = tmp_path / "project"
+    nested = project / "nested"
+    nested.mkdir(parents=True)
+    verified_file = project / "verified.py"
+    _write_test_secret(verified_file)
+    verified_fp = scan_worktree(
+        ScanOptions(root=project, project_root=project),
+        builtin_rules(),
+        build_ignore_spec(project, ()),
+    ).findings[0].fingerprint
+    newly_added = nested / "unverified.py"
+    _write_test_secret(newly_added)
+    ordinary_legacy = "d" * 64
+    baseline_path = project / ".promptrecon.baseline.json"
+    payload: dict[str, object] = {"version": legacy_version, "entries": [verified_fp, ordinary_legacy]}
+    if legacy_version == 2:
+        payload["scope"] = {"type": "worktree", "target": "."}
+    baseline_path.write_text(json.dumps(payload), encoding="utf-8", newline="\n")
+
+    partial = cli_module.build_parser().parse_args(
+        ["baseline", "update", str(nested), "--baseline", str(baseline_path)]
+    )
+    assert cli_module.cmd_baseline(partial) == 0
+    explicit = set(json.loads(baseline_path.read_text(encoding="utf-8"))["unverified_entries"])
+    assert len(explicit) == 1
+
+    ignore_path = project / ".promptignore"
+    ignore_path.write_text("nested/unverified.py\n", encoding="utf-8", newline="\n")
+    full = cli_module.build_parser().parse_args(
+        ["baseline", "update", str(project), "--baseline", str(baseline_path)]
+    )
+    assert cli_module.cmd_baseline(full) == 0
+    capsys.readouterr()
+    migrated = json.loads(baseline_path.read_text(encoding="utf-8"))
+    assert migrated["version"] == 2
+    assert set(migrated["entries"]) == {verified_fp, ordinary_legacy} | explicit
+    assert set(migrated["unverified_entries"]) == explicit
+
+    for action in ("audit", "diff"):
+        check_args = cli_module.build_parser().parse_args(
+            ["baseline", action, str(project), "--baseline", str(baseline_path)]
+        )
+        assert cli_module.cmd_baseline(check_args) == 0
+        output = capsys.readouterr().out
+        assert "stale=1, unverified=1" in output
+        assert "active=1" in output
+
+    assert cli_module.cmd_baseline(full) == 0
+    capsys.readouterr()
+    next_update = json.loads(baseline_path.read_text(encoding="utf-8"))
+    assert set(next_update["entries"]) == {verified_fp} | explicit
+    assert set(next_update["unverified_entries"]) == explicit
+    for action in ("update", "audit", "diff", "update"):
+        repeat_args = cli_module.build_parser().parse_args(
+            ["baseline", action, str(project), "--baseline", str(baseline_path)]
+        )
+        assert cli_module.cmd_baseline(repeat_args) == 0
+        capsys.readouterr()
+        repeated = json.loads(baseline_path.read_text(encoding="utf-8"))
+        assert set(repeated["entries"]) == {verified_fp} | explicit
+        assert set(repeated["unverified_entries"]) == explicit
+    prune = cli_module.build_parser().parse_args(
+        ["baseline", "prune", str(project), "--baseline", str(baseline_path)]
+    )
+    with pytest.raises(ValueError, match="configuration changed or files could not be verified"):
+        cli_module.cmd_baseline(prune)
+
+    ignore_path.unlink()
+    assert cli_module.cmd_baseline(full) == 0
+    observed = json.loads(baseline_path.read_text(encoding="utf-8"))
+    assert not (explicit & set(observed.get("unverified_entries", [])))
+    newly_added.unlink()
+    audit = cli_module.build_parser().parse_args(
+        ["baseline", "audit", str(project), "--baseline", str(baseline_path)]
+    )
+    assert cli_module.cmd_baseline(audit) == 0
+    assert "stale=1" in capsys.readouterr().out
+    assert cli_module.cmd_baseline(prune) == 0
+    capsys.readouterr()
+
+
+@pytest.mark.parametrize("initial_state", ["create", "partial", "legacy-v1", "legacy-v2"])
+def test_unverified_entries_remain_protected_until_a_full_scan_observes_them(
+    tmp_path: Path, initial_state: str, monkeypatch: pytest.MonkeyPatch
+):
+    project = tmp_path / "project"
+    nested = project / "nested"
+    nested.mkdir(parents=True)
+    _write_test_secret(project / "present.py")
+    later = nested / "later.py"
+    _write_test_secret(later)
+    baseline_path = project / ".promptrecon.baseline.json"
+    _isolate_baseline_git(monkeypatch)
+    _baseline_git(project, "init", "-q")
+
+    if initial_state == "create":
+        later.unlink()
+        assert _baseline_command("create", project, baseline_path).returncode == 0
+        _write_test_secret(later)
+        assert _baseline_command("update", later, baseline_path).returncode == 0
+    elif initial_state.startswith("legacy"):
+        version = int(initial_state[-1])
+        old: dict[str, object] = {"version": version, "entries": ["e" * 64]}
+        if version == 2:
+            old["scope"] = {"type": "worktree", "target": "."}
+        baseline_path.write_text(json.dumps(old), encoding="utf-8", newline="\n")
+        assert _baseline_command("update", nested, baseline_path).returncode == 0
+    else:
+        assert _baseline_command("update", nested, baseline_path).returncode == 0
+
+    protected = set(json.loads(baseline_path.read_text(encoding="utf-8"))["unverified_entries"])
+    assert len(protected) == 1
+    (project / ".promptignore").write_text("nested/later.py\n", encoding="utf-8", newline="\n")
+    for _ in range(2):
+        assert _baseline_command("update", project, baseline_path).returncode == 0
+        assert protected <= set(json.loads(baseline_path.read_text(encoding="utf-8"))["entries"])
+        assert protected <= set(json.loads(baseline_path.read_text(encoding="utf-8"))["unverified_entries"])
+    (project / ".promptignore").unlink()
+    assert _baseline_command("update", project, baseline_path).returncode == 0
+    promoted = json.loads(baseline_path.read_text(encoding="utf-8"))
+    assert protected <= set(promoted["entries"])
+    assert not (protected & set(promoted.get("unverified_entries", [])))

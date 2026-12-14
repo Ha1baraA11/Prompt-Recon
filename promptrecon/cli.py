@@ -458,7 +458,7 @@ def cmd_baseline(args: argparse.Namespace) -> int:
     if args.action == "update":
         if partial_or_mismatch:
             entries = existing.entries | diff.added
-            saved_scope = existing.scope if existing.scope is not None else current_scope
+            saved_scope = existing.scope
             saved_config_fingerprint = existing.config_fingerprint
             saved_unverified_entries = existing.unverified_entries | diff.added
             write_baseline_entries(
@@ -473,7 +473,11 @@ def cmd_baseline(args: argparse.Namespace) -> int:
             return 0
 
         entries = diff.active | diff.added | unverified_set
-        saved_unverified_entries = frozenset() if missing_config and not unverified_scan else unverified_set
+        saved_unverified_entries = (
+            diff.stale & existing.unverified_entries
+            if missing_config and not unverified_scan
+            else unverified_set
+        )
         write_baseline_entries(
             baseline_path, entries, force=True, scope=current_scope,
             config_fingerprint=config_fingerprint, unverified_entries=saved_unverified_entries,
