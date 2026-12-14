@@ -286,7 +286,9 @@ def _find_object_history(root: Path, object_id: str, ref: str) -> tuple[str | No
         root,
         "log",
         ref,
+        "--topo-order",
         "--reverse",
+        "-m",
         "--raw",
         "--no-abbrev",
         "--no-renames",
@@ -310,6 +312,8 @@ def _find_object_history(root: Path, object_id: str, ref: str) -> tuple[str | No
             if len(pending_metadata) >= 5 and current_commit is not None:
                 new_oid = pending_metadata[3].decode("ascii", errors="replace")
                 if new_oid == object_id:
+                    if first_commit is None:
+                        first_commit = current_commit
                     path = field.decode("utf-8", errors="surrogateescape")
                     path_commits.setdefault(path, current_commit)
             pending_metadata = []
@@ -319,8 +323,6 @@ def _find_object_history(root: Path, object_id: str, ref: str) -> tuple[str | No
             sha = field[sentinel + 1 :].strip().decode("ascii", errors="replace")
             if sha and all(char in "0123456789abcdefABCDEF" for char in sha):
                 current_commit = sha
-                if first_commit is None:
-                    first_commit = sha
             field = field[:sentinel]
 
         field = field.strip(b"\n")
@@ -412,7 +414,7 @@ def _validate_history_target(root: Path, options: ScanOptions, target_rel: str |
     # --name-only examines every relevant commit in the selected ref history;
     # unlike ls-tree, git log accepts --all as a revision-set selector.
     revision_args = ["--all"] if ref == "--all" else [validated_ref]
-    args = ["log", *revision_args, "--format=", "--name-only", "-z", "--", target_rel]
+    args = ["log", *revision_args, "-m", "--format=", "--name-only", "-z", "--", target_rel]
     try:
         names = _git(root, *args).split(b"\0")
     except GitError as exc:

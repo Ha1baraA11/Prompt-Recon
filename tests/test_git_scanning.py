@@ -878,6 +878,185 @@ def test_history_subdirectory_keeps_old_path_after_move_out_of_scope_or_into_ign
     assert set(result.scanned_paths) == {"sub/old.py"}
 
 
+def _merge_no_ff(root: Path, branch: str, message: str) -> str:
+    _git(root, "merge", "--no-ff", "-m", message, branch)
+    return _git(root, "rev-parse", "HEAD").decode().strip()
+
+
+@pytest.mark.parametrize("delete_after_merge", [False, True])
+def test_merge_added_file_history_and_single_file_target_attribute_merge(
+    tmp_path: Path, delete_after_merge: bool
+):
+    root = _repo(tmp_path)
+    (root / "base.txt").write_text("base\n", encoding="utf-8", newline="\n")
+    _commit(root, "base")
+    _git(root, "checkout", "-qb", "feature")
+    (root / "feature.txt").write_text("feature side\n", encoding="utf-8", newline="\n")
+    _commit(root, "advance feature")
+    _git(root, "checkout", "main")
+    (root / "main.txt").write_text("main side\n", encoding="utf-8", newline="\n")
+    _commit(root, "advance main")
+    _git(root, "merge", "--no-ff", "--no-commit", "feature")
+    (root / "merge-added.py").write_text(f"payload: {_secret()}\n", encoding="utf-8", newline="\n")
+    merge_commit = _commit(root, "merge with newly added file")
+    if delete_after_merge:
+        (root / "merge-added.py").unlink()
+        deletion_commit = _commit(root, "delete merge-added file")
+    else:
+        deletion_commit = None
+
+    full_result = git_scanning.scan_history(root, _options(root), _rules(), _ignore())
+    file_result = git_scanning.scan_history(
+        root, _options(root / "merge-added.py"), _rules(), _ignore()
+    )
+
+    for result in (full_result, file_result):
+        assert [(finding.path, finding.commit) for finding in result.findings] == [
+            ("merge-added.py", merge_commit)
+        ]
+        assert result.errors == []
+    assert deletion_commit != merge_commit
+
+
+def test_merge_conflict_resolution_new_blob_is_introduced_by_merge(tmp_path: Path):
+    root = _repo(tmp_path)
+    (root / "base.txt").write_text("base\n", encoding="utf-8", newline="\n")
+    _commit(root, "base")
+    _git(root, "checkout", "-qb", "feature")
+    (root / "conflict.py").write_text("feature side\n", encoding="utf-8", newline="\n")
+    _commit(root, "feature adds conflict file")
+    _git(root, "checkout", "main")
+    (root / "conflict.py").write_text("main side\n", encoding="utf-8", newline="\n")
+    _commit(root, "main adds conflict file")
+    merged = _REAL_RUN(
+        ["git", "-c", "core.fsmonitor=false", "merge", "--no-ff", "-m", "merge conflict", "feature"],
+        cwd=root,
+        env={**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"},
+        capture_output=True,
+        check=False,
+    )
+    assert merged.returncode != 0
+    (root / "conflict.py").write_text(
+        f"resolved payload: {_secret()}\n", encoding="utf-8", newline="\n"
+    )
+    merge_commit = _commit(root, "resolve conflict with new token")
+
+    result = git_scanning.scan_history(root, _options(root), _rules(), _ignore())
+
+    assert [(finding.path, finding.commit) for finding in result.findings] == [
+        ("conflict.py", merge_commit)
+    ]
+
+
+def test_file_renamed_during_merge_attributes_new_and_old_paths_correctly(tmp_path: Path):
+    root = _repo(tmp_path)
+    (root / "old.py").write_text(f"payload: {_secret()}\n", encoding="utf-8", newline="\n")
+    original_commit = _commit(root, "add original token")
+    _git(root, "checkout", "-qb", "feature")
+    (root / "feature.txt").write_text("advance feature\n", encoding="utf-8", newline="\n")
+    _commit(root, "advance feature")
+    _git(root, "checkout", "main")
+    (root / "main.txt").write_text("advance main\n", encoding="utf-8", newline="\n")
+    _commit(root, "advance main")
+    _git(root, "merge", "--no-ff", "--no-commit", "feature")
+    _git(root, "mv", "old.py", "new.py")
+    merge_commit = _commit(root, "merge with rename")
+
+    result = git_scanning.scan_history(root, _options(root), _rules(), _ignore())
+
+    findings = {finding.path: finding.commit for finding in result.findings}
+    assert findings["new.py"] == merge_commit
+    assert findings["old.py"] == original_commit
+
+
+def test_file_introduced_on_parent_branch_keeps_parent_commit_after_merge(tmp_path: Path):
+    root = _repo(tmp_path)
+    (root / "base.txt").write_text("base\n", encoding="utf-8", newline="\n")
+    _commit(root, "base")
+    _git(root, "checkout", "-qb", "feature")
+    (root / "branch-added.py").write_text(f"payload: {_secret()}\n", encoding="utf-8", newline="\n")
+    feature_commit = _commit(root, "introduce token on feature")
+    _git(root, "checkout", "main")
+    (root / "main.txt").write_text("advance main\n", encoding="utf-8", newline="\n")
+    _commit(root, "advance main")
+    merge_commit = _merge_no_ff(root, "feature", "merge feature")
+
+    result = git_scanning.scan_history(root, _options(root), _rules(), _ignore())
+
+    assert [(finding.path, finding.commit) for finding in result.findings] == [
+        ("branch-added.py", feature_commit)
+    ]
+    assert feature_commit != merge_commit
+
+
+def test_shared_blob_present_on_both_merge_parents_keeps_original_commit(tmp_path: Path):
+    root = _repo(tmp_path)
+    (root / "shared.py").write_text(
+        f"payload: {_secret()}\n", encoding="utf-8", newline="\n"
+    )
+    original_commit = _commit(root, "introduce shared token")
+    _git(root, "checkout", "-qb", "feature")
+    (root / "feature.txt").write_text("feature side\n", encoding="utf-8", newline="\n")
+    _commit(root, "advance feature")
+    _git(root, "checkout", "main")
+    (root / "main.txt").write_text("main side\n", encoding="utf-8", newline="\n")
+    _commit(root, "advance main")
+    merge_commit = _merge_no_ff(root, "feature", "merge shared blob")
+
+    result = git_scanning.scan_history(root, _options(root), _rules(), _ignore())
+
+    findings = {finding.path: finding.commit for finding in result.findings}
+    assert findings["shared.py"] == original_commit
+    assert merge_commit not in findings.values()
+
+
+def test_object_history_never_uses_deletion_as_introducing_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    root = _repo(tmp_path)
+    (root / "deleted.py").write_text(f"payload: {_secret()}\n", encoding="utf-8", newline="\n")
+    introduction = _commit(root, "add token")
+    object_id = _git(root, "rev-parse", "HEAD:deleted.py").decode().strip()
+    (root / "deleted.py").unlink()
+    deletion = _commit(root, "delete token")
+
+    first_commit, path_commits = git_scanning._find_object_history(root, object_id, "HEAD")
+
+    assert first_commit == introduction
+    assert first_commit != deletion
+    assert path_commits["deleted.py"] == introduction
+
+    # Even if Git returns only a deletion record, never attribute it as the introducer.
+    deletion_only = (
+        f"\x01{deletion}\n:100644 000000 {object_id} {'0' * 40} D\0deleted.py\0".encode()
+    )
+    monkeypatch.setattr(git_scanning, "_git", lambda *_args, **_kwargs: deletion_only)
+    assert git_scanning._find_object_history(root, object_id, "HEAD") == (None, {})
+
+
+def test_single_file_history_target_accepts_merge_commit_ref(tmp_path: Path):
+    root = _repo(tmp_path)
+    (root / "base.txt").write_text("base\n", encoding="utf-8", newline="\n")
+    _commit(root, "base")
+    _git(root, "checkout", "-qb", "feature")
+    (root / "feature.txt").write_text("advance feature\n", encoding="utf-8", newline="\n")
+    _commit(root, "advance feature")
+    _git(root, "checkout", "main")
+    (root / "main.txt").write_text("advance main\n", encoding="utf-8", newline="\n")
+    _commit(root, "advance main")
+    _git(root, "merge", "--no-ff", "--no-commit", "feature")
+    (root / "merge-ref.py").write_text(f"payload: {_secret()}\n", encoding="utf-8", newline="\n")
+    merge_commit = _commit(root, "merge introducing file")
+
+    result = git_scanning.scan_history(
+        root, _options(root / "merge-ref.py"), _rules(), _ignore(), ref=merge_commit
+    )
+
+    assert [(finding.path, finding.commit) for finding in result.findings] == [
+        ("merge-ref.py", merge_commit)
+    ]
+
+
 @pytest.mark.parametrize("mode", ["history", "staged"])
 def test_baseline_create_subdirectory_keeps_target_scope(tmp_path: Path, mode: str):
     root = _repo(tmp_path)
