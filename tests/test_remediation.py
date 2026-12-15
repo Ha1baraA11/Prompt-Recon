@@ -626,3 +626,29 @@ def test_os_binding_in_unrelated_nested_function_body_allows_apply_and_runs(
     namespace: dict[str, object] = {}
     exec(compile(path.read_text(encoding="utf-8"), str(path), "exec"), namespace)
     assert namespace["token"] == "from-environment"
+
+
+def test_python_patch_handles_embedded_quotes_and_escaped_trailing_backslashes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    value = "credential's \"quoted\" part " + "\\" * 2
+    path = tmp_path / "settings.py"
+    path.write_text(
+        "api_key = " + repr(value) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+
+    preview = plan_python_patch(path, line=1)
+
+    assert value not in preview.diff_preview
+    assert value not in preview.replacement_line
+    compile(preview.patched_text, str(path), "exec")
+    monkeypatch.setenv("SECURE_PROMPT_KEY", "replacement-value")
+    apply_python_patch(preview)
+
+    namespace: dict[str, object] = {}
+    exec(compile(path.read_text(encoding="utf-8"), str(path), "exec"), namespace)
+    assert namespace["api_key"] == "replacement-value"
+    assert value not in path.read_text(encoding="utf-8")

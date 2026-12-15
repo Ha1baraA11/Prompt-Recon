@@ -1385,6 +1385,56 @@ def test_all_env_key_quote_combinations_scan_in_worktree_staged_history_and_hook
     assert all(secret.encode() not in hook_output for secret in secrets)
 
 
+def test_embedded_quote_credentials_scan_in_all_entry_points_without_plaintext_leaks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    root = _repo(tmp_path)
+    apostrophe_value = "history's " + "credential" + "_A9B8" * 3
+    escaped_value = 'staged \\"credential\\"' + "_C7D6" * 3
+    history_payload = 'API_KEY="' + apostrophe_value + '"\n'
+    staged_payload = 'CLIENT_SECRET="' + escaped_value + '"\n'
+    (root / "history.env").write_text(history_payload, encoding="utf-8", newline="\n")
+    _commit(root, "add embedded quote history credential")
+    (root / "staged.env").write_text(staged_payload, encoding="utf-8", newline="\n")
+    options = _options(root)
+    rules = builtin_rules()
+    ignores = _ignore()
+
+    worktree = scan_worktree(options, rules, ignores)
+    assert {finding.path for finding in worktree.findings} == {"history.env", "staged.env"}
+    assert len(worktree.findings) == 2
+    assert apostrophe_value not in " ".join(finding.redacted for finding in worktree.findings)
+    assert escaped_value not in " ".join(finding.redacted for finding in worktree.findings)
+
+    _git(root, "add", "staged.env")
+    staged = git_scanning.scan_staged(root, options, rules, ignores)
+    history = git_scanning.scan_history(root, options, rules, ignores)
+    assert [(finding.path, finding.rule_id) for finding in staged.findings] == [("staged.env", "generic_secret")]
+    assert [(finding.path, finding.rule_id) for finding in history.findings] == [("history.env", "generic_secret")]
+
+    monkeypatch.chdir(root)
+    assert _invoke_hook(["install"]) == 0
+    hook_env = {
+        **os.environ,
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_SYSTEM": os.devnull,
+        "GIT_CONFIG_NOSYSTEM": "1",
+    }
+    hook_result = _REAL_RUN(
+        ["git", "-c", "core.fsmonitor=false", "hook", "run", "pre-commit"],
+        cwd=root,
+        env=hook_env,
+        capture_output=True,
+        check=False,
+    )
+    hook_output = hook_result.stdout + hook_result.stderr
+    assert hook_result.returncode == 1
+    assert b"staged.env" in hook_output
+    assert b"REDACTED" in hook_output
+    assert apostrophe_value.encode() not in hook_output
+    assert escaped_value.encode() not in hook_output
+
+
 def test_nested_ignore_scopes_all_scan_modes_and_explicit_file(tmp_path: Path):
     root = _repo(tmp_path)
     (root / "src" / "nested").mkdir(parents=True)

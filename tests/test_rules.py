@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from promptrecon.core import _compile_rule, _is_placeholder, scan_content
+from promptrecon.core import _compile_rule, _is_placeholder, fingerprint, match_content, redact, scan_content
 from promptrecon.models import Rule
 from promptrecon.rules.defaults import builtin_rules
 
@@ -240,6 +240,78 @@ def test_prefixed_credential_negatives_stay_filtered_when_quoted_or_unquoted() -
     )
 
     assert scan_content(text, builtin_rules(), ".env") == []
+
+
+@pytest.mark.parametrize(
+    ("path", "key", "quote", "value"),
+    [
+        (".env", "API_KEY", '"', "env's embedded credential"),
+        ("settings.json", '"client_secret"', '"', "json's embedded credential"),
+        ("settings.yaml", "client_secret", '"', "yaml's embedded credential"),
+        ("settings.toml", "password", '"', "toml's embedded credential"),
+        ("settings.py", "api_key", '"', "python's embedded credential"),
+        (".env", "API_KEY", "'", 'env "embedded" credential'),
+        ("settings.json", '"client_secret"', "'", 'json "embedded" credential'),
+        ("settings.yaml", "client_secret", "'", 'yaml "embedded" credential'),
+        ("settings.toml", "password", "'", 'toml "embedded" credential'),
+        ("settings.py", "api_key", "'", 'python "embedded" credential'),
+        (".env", "API_KEY", '"', r'escaped \" quote credential'),
+        (".env", "API_KEY", "'", r"escaped \' quote credential"),
+        ("settings.json", '"client_secret"', '"', r'json escaped \" quote credential'),
+        ("settings.toml", "password", '"', "backslashes " + "\\" * 2 + " ending"),
+        ("settings.yaml", "client_secret", "'", "backslashes " + "\\" * 4),
+    ],
+)
+def test_generic_secret_preserves_full_quoted_values_with_quotes_and_escapes(
+    path: str, key: str, quote: str, value: str,
+) -> None:
+    delimiter = ":" if path.endswith((".json", ".yaml")) else "="
+    text = f"{key}{delimiter} {quote}{value}{quote}"
+
+    matches = match_content(text, builtin_rules())
+    findings = scan_content(text, builtin_rules(), path)
+
+    assert len(matches) == 1
+    assert matches[0].rule.id == "generic_secret"
+    assert matches[0].rule.secret_group == 2
+    assert _compile_rule(matches[0].rule.pattern).groups == 2
+    assert matches[0].secret == value
+    assert len(findings) == 1
+    assert findings[0].fingerprint == fingerprint("generic_secret", path, value)
+    assert findings[0].redacted == redact(value)
+    assert f"len={len(value)}" in findings[0].redacted
+    assert value not in findings[0].redacted
+
+
+def test_generic_secret_does_not_bleed_across_fields_or_match_templates() -> None:
+    text = "\n".join(
+        [
+            '{"api_key": "short", "description": "' + "ordinary-value-that-is-long" + '"}',
+            '{"api_key": "' + "short" + "\\\\" + '", "description": "' + "another-long-ordinary-value" + '"}',
+            'api_key = "' + "credential" + '" # trailing comment',
+            'api_key = "' + "credential" + '" + suffix',
+            "b'api_key = \"' + token_b + b'\"'",
+            "password = \"${SECRET}\"",
+            "password = \"/var/run/secret-file\"",
+            "password = \"$SECRET\"",
+            'password = "' + r'\"$SECRET\"' + '"',
+        ]
+    )
+
+    findings = scan_content(text, builtin_rules(), "settings.py")
+
+    assert [finding.line for finding in findings] == [3]
+
+
+def test_generic_secret_unterminated_long_values_fail_quickly() -> None:
+    import time
+
+    long_plain = 'api_key = "' + "x" * 20_000
+    long_escaped = 'api_key = "' + "\\\\" * 10_000
+    started = time.perf_counter()
+
+    assert scan_content(long_plain + "\n" + long_escaped, builtin_rules(), "settings.env") == []
+    assert time.perf_counter() - started < 1.0
 
 
 def test_compiled_rules_are_cached() -> None:
