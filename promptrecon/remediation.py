@@ -5,10 +5,12 @@ from __future__ import annotations
 import ast
 import copy
 import hashlib
+import io
 import os
 import re
 import stat
 import tempfile
+import tokenize
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -420,7 +422,30 @@ def plan_python_patch(
     replacement = f'os.environ["{env_var}"]'.encode()
     patched_line = (source_line_bytes[:value_start] + replacement + source_line_bytes[value_end:]).decode("utf-8")
     replacement_line = patched_line.rstrip("\r\n")
-    preview_line = (source_line_bytes[:value_start] + replacement).decode("utf-8").rstrip("\r\n")
+    preview_bytes = source_line_bytes[:value_start]
+    if isinstance(assignment, ast.AnnAssign):
+        annotation_strings = [
+            node
+            for node in ast.walk(assignment.annotation)
+            if isinstance(node, ast.Constant)
+            and isinstance(node.value, str)
+            and node.lineno == node.end_lineno == line_number
+            and node.col_offset is not None
+            and node.end_col_offset is not None
+        ]
+        for node in sorted(annotation_strings, key=lambda item: item.col_offset, reverse=True):
+            assert node.col_offset is not None and node.end_col_offset is not None
+            preview_bytes = (
+                preview_bytes[: node.col_offset]
+                + b'"<redacted>"'
+                + preview_bytes[node.end_col_offset :]
+            )
+    preview_candidate = (preview_bytes + replacement + source_line_bytes[value_end:]).decode("utf-8").rstrip("\r\n")
+    comment = next(
+        (token for token in tokenize.generate_tokens(io.StringIO(preview_candidate).readline) if token.type == tokenize.COMMENT),
+        None,
+    )
+    preview_line = preview_candidate[: comment.start[1]].rstrip() if comment is not None else preview_candidate
 
     patched_lines = list(lines)
     patched_lines[line_number - 1] = patched_line

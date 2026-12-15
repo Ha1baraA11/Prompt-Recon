@@ -34,7 +34,7 @@ Prompt-Recon is an offline-first secret scanner for source code and AI-assisted 
 - Uses one project context for stable project-relative paths and fingerprints across worktree, subdirectory, single-file, staged, and history scans.
 - Resolves default config and baseline files from that project context, scopes staged and history targets consistently, and prevents pruning a baseline from another project.
 - Includes 34 offline built-in rules. Run `promptrecon rules list` for their IDs and descriptions.
-- Supports `.gitignore`, `.promptignore`, TOML configuration, custom data-only rules, inline allow markers, and fingerprint-only baselines.
+- Supports layered nested `.gitignore` and `.promptignore` rules, TOML configuration, custom data-only rules, inline allow markers, and fingerprint-only baselines.
 - Writes console, JSON, JSONL, CSV, Markdown, and SARIF 2.1.0 reports with redacted match values.
 - Provides AST-checked, preview-first remediation for eligible single-line Python string assignments.
 
@@ -118,7 +118,7 @@ Baseline v2 records the scan scope and remains compatible with v1 baselines, whi
 
 A first partial `update` leaves an uninitialized or v1 baseline without a saved scope, so a later full-worktree `update` can establish `worktree/.` and its config fingerprint. During that legacy migration, entries previously marked unverified remain protected until a full scan observes them.
 
-The default path is `.promptrecon.baseline.json`; select another with `--baseline path/to/baseline.json`. An explicitly selected config or baseline must exist and validate; a missing path is an input error rather than a request to use defaults. Baseline v2 also records a fingerprint of the effective config and ignore-file inputs. `prune` is blocked when that fingerprint is missing or differs, or when oversized files could not be verified. Baseline commands can also scan staged content or Git history using `--staged` or `--history --ref main`. For staged scans without `--config`, `.promptrecon.toml`, `.gitignore`, and `.promptignore` are read from the Git index, so unstaged edits to those files do not affect staged scan results. Scanning normalizes UTF-8 BOMs and LF, CRLF, or CR line endings for consistent matches, allowlist handling, line numbers, and fingerprints.
+The default path is `.promptrecon.baseline.json`; select another with `--baseline path/to/baseline.json`. An explicitly selected config or baseline must exist and validate; a missing path is an input error rather than a request to use defaults. Baseline v2 also records a fingerprint of the effective config and ignore-file inputs. `prune` is blocked when that fingerprint is missing or differs, or when oversized files could not be verified. Baseline commands can also scan staged content or Git history using `--staged` or `--history --ref main`. Nested `.gitignore` and `.promptignore` files are evaluated by directory: worktree scans use current files, staged scans use the Git index snapshot, and history scans use the current worktree snapshot. For staged scans without `--config`, `.promptrecon.toml`, `.gitignore`, and `.promptignore` are read from the Git index, so unstaged edits to those files do not affect staged results. Ignore files normalize UTF-8 BOMs; scanned text also normalizes UTF-8 BOMs and LF, CRLF, or CR line endings for consistent matches, allowlist handling, line numbers, and fingerprints.
 
 ## Configuration
 
@@ -144,7 +144,7 @@ confidence = 0.9
 # secret_group = 1
 ```
 
-`exclude` and `disable_rules` are lists of strings. `max_file_size` must be a positive integer. Each `[[rule]]` requires `id`, `description`, and a valid regular-expression `pattern`; `severity` can be `low`, `medium`, `high`, or `critical`, and `confidence` is optional. Custom rules are declarative TOML and do not execute Python code. `.gitignore` and `.promptignore` patterns are also honored.
+`exclude` and `disable_rules` are lists of strings. `max_file_size` must be a positive integer. Each `[[rule]]` requires `id`, `description`, and a valid regular-expression `pattern`; `severity` can be `low`, `medium`, `high`, or `critical`, and `confidence` is optional. Custom rules are declarative TOML and do not execute Python code. Root and nested `.gitignore` and `.promptignore` rules are honored. `doctor` checks scan preflight inputs, including `scan.exclude` and root or nested ignore files; an explicitly selected missing `--baseline` or invalid/non-regular ignore input returns exit code 2.
 
 ## Built-in rules
 
@@ -159,7 +159,7 @@ The 34 built-in offline rules cover AI providers, Git hosting, cloud and infrast
 
 ## Safe Python remediation
 
-`promptrecon patch` previews a proposed change and does not write by default. It handles only a single-line Python assignment whose value is a string literal. Applying a patch preserves an existing UTF-8 BOM, line endings, and permissions, and refuses symlink or hardlink targets. Review the diff before adding `--apply`:
+`promptrecon patch` previews a proposed change and does not write by default. It handles only a single-line Python assignment whose value is a string literal. Previews preserve complete Python expressions, redact string literals in type annotations, and omit true trailing comments; applying a patch preserves the original annotations, comments, UTF-8 BOM, line endings, and permissions, and refuses symlink or hardlink targets. Review the diff before adding `--apply`:
 
 ```bash
 promptrecon patch settings.py --line 12 --env-var SERVICE_TOKEN

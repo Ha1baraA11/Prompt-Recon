@@ -380,6 +380,69 @@ def test_diff_redacts_secret_retained_in_trailing_comment(tmp_path: Path):
     assert raw_secret in preview.replacement_line
 
 
+@pytest.mark.parametrize(
+    ("source", "expected_preview"),
+    [
+        ('token = ("fixture")\n', '+token = (os.environ["SECURE_PROMPT_KEY"])'),
+        ('token = (("fixture"))\n', '+token = ((os.environ["SECURE_PROMPT_KEY"]))'),
+        (
+            'token = (("fixture"))  # trailing comment\n',
+            '+token = ((os.environ["SECURE_PROMPT_KEY"]))',
+        ),
+        ('token: str = ("fixture")\n', '+token: str = (os.environ["SECURE_PROMPT_KEY"])'),
+        (
+            'token: "' + "Sec" + "ret#Type" + '" = ("fixture")  # annotation comment\n',
+            '+token: "<redacted>" = (os.environ["SECURE_PROMPT_KEY"])',
+        ),
+        (
+            'προσωρινό = (("fixture"))  # retain 雪\n',
+            '+προσωρινό = ((os.environ["SECURE_PROMPT_KEY"]))',
+        ),
+    ],
+)
+def test_preview_preserves_expression_suffix_and_redacts_annotation_strings(
+    tmp_path: Path, source: str, expected_preview: str
+):
+    path = tmp_path / "settings.py"
+    path.write_text(source, encoding="utf-8", newline="\n")  # promptrecon: allow
+
+    preview = plan_python_patch(path, line=1)
+
+    assert expected_preview in preview.diff_preview
+    assert "annotation comment" not in preview.diff_preview
+    assert "retain 雪" not in preview.diff_preview
+    if '"<redacted>"' in expected_preview:
+        assert '"<redacted>"' in preview.diff_preview
+    original_suffix = source.split('"fixture"', 1)[1].rstrip("\n")
+    assert preview.replacement_line.endswith(original_suffix)
+    assert path.read_text(encoding="utf-8") == source
+    compile(preview.patched_text, str(path), "exec")
+
+    if "annotation comment" in source:
+        apply_python_patch(preview)
+        applied = path.read_text(encoding="utf-8")
+        assert applied.endswith('  # annotation comment\n')
+        assert ("Sec" + "ret#Type") in applied
+
+
+def test_preview_assignment_expression_ast_matches_applied_assignment(tmp_path: Path):
+    path = tmp_path / "settings.py"
+    path.write_text('token = ((("fixture")))  # keep this\n', encoding="utf-8", newline="\n")  # promptrecon: allow
+
+    preview = plan_python_patch(path, line=1)
+    preview_line = next(line[1:] for line in preview.diff_preview.splitlines() if line.startswith("+token ="))
+    preview_assignment = ast.parse(preview_line).body[0]
+    preview_expression = ast.dump(preview_assignment.value, include_attributes=False)
+
+    apply_python_patch(preview)
+    applied_assignment = next(
+        node for node in ast.parse(path.read_text(encoding="utf-8")).body if isinstance(node, ast.Assign)
+    )
+
+    assert preview_expression == ast.dump(applied_assignment.value, include_attributes=False)
+    assert path.read_text(encoding="utf-8").endswith("  # keep this\n")
+
+
 def test_apply_revalidates_preview_before_touching_file(tmp_path: Path):
     path = tmp_path / "settings.py"
     path.write_text('token = "fixture"\n', encoding="utf-8", newline="\n")  # promptrecon: allow

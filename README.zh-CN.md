@@ -34,7 +34,7 @@ Prompt-Recon 是面向源代码与 AI 辅助开发工作流的离线优先凭据
 - 使用统一的项目上下文，使工作树、子目录、单文件、暂存区和历史扫描具有一致的项目相对路径与稳定指纹。
 - 根据项目上下文解析默认配置和 baseline，并统一限定暂存区与历史扫描的目标范围；禁止清理其他项目的 baseline。
 - 内置 34 条离线规则。运行 `promptrecon rules list` 查看规则 ID 和描述。
-- 支持 `.gitignore`、`.promptignore`、TOML 配置、声明式自定义规则、行内 allow 标记和仅含指纹的 baseline。
+- 支持分层读取根目录及嵌套 `.gitignore`、`.promptignore`，以及 TOML 配置、声明式自定义规则、行内 allow 标记和仅含指纹的 baseline。
 - 输出控制台、JSON、JSONL、CSV、Markdown 和 SARIF 2.1.0 报告，并对命中值脱敏。
 - 对符合条件的单行 Python 字符串赋值提供基于 AST 校验、默认预览的安全修复。
 
@@ -118,7 +118,7 @@ Baseline v2 会记录扫描范围，并兼容读取没有范围元数据的 v1 �
 
 首次部分 `update` 会让尚未初始化或 v1 baseline 暂不记录范围，因此后续完整工作树 `update` 可以写入 `worktree/.` 范围及配置指纹。迁移旧 baseline 时，先前标记为未验证的条目会继续受到保护，直到完整扫描实际观察到它们。
 
-默认文件是 `.promptrecon.baseline.json`；可用 `--baseline path/to/baseline.json` 指定其他路径。显式指定的配置或 baseline 文件必须存在且有效；路径缺失会作为输入错误报告，不会静默回退到默认值。Baseline v2 还会记录有效配置和 ignore 文件的指纹。如果该指纹缺失或不匹配，或者存在无法验证的超大文件，`prune` 会被阻止。Baseline 命令也可以通过 `--staged` 或 `--history --ref main` 扫描暂存内容或 Git 历史。暂存扫描未指定 `--config` 时，会从 Git 索引读取 `.promptrecon.toml`、`.gitignore` 和 `.promptignore`，未暂存的文件改动不会影响暂存扫描结果。扫描会统一处理 UTF-8 BOM 和 LF、CRLF、CR 换行，使匹配、允许列表、行号和指纹保持一致。
+默认文件是 `.promptrecon.baseline.json`；可用 `--baseline path/to/baseline.json` 指定其他路径。显式指定的配置或 baseline 文件必须存在且有效；路径缺失会作为输入错误报告，不会静默回退到默认值。Baseline v2 还会记录有效配置和 ignore 文件的指纹。如果该指纹缺失或不匹配，或者存在无法验证的超大文件，`prune` 会被阻止。Baseline 命令也可以通过 `--staged` 或 `--history --ref main` 扫描暂存内容或 Git 历史。根目录及嵌套 `.gitignore`、`.promptignore` 会按目录分层生效：工作树扫描使用当前文件，暂存扫描使用 Git 索引快照，历史扫描使用当前工作树快照。暂存扫描未指定 `--config` 时，会从 Git 索引读取 `.promptrecon.toml`、`.gitignore` 和 `.promptignore`，未暂存的文件改动不会影响暂存扫描结果。Ignore 文件会规范化 UTF-8 BOM；扫描文本也会统一处理 UTF-8 BOM 和 LF、CRLF、CR 换行，使匹配、允许列表、行号和指纹保持一致。
 
 ## 配置
 
@@ -144,7 +144,7 @@ confidence = 0.9
 # secret_group = 1
 ```
 
-`exclude` 和 `disable_rules` 均为字符串列表；`max_file_size` 必须是正整数。每个 `[[rule]]` 都必须提供 `id`、`description` 和有效正则表达式 `pattern`；`severity` 可选 `low`、`medium`、`high` 或 `critical`，`confidence` 为可选项。自定义规则是声明式 TOML，不会执行 Python 代码。扫描也会遵循 `.gitignore` 和 `.promptignore`。
+`exclude` 和 `disable_rules` 均为字符串列表；`max_file_size` 必须是正整数。每个 `[[rule]]` 都必须提供 `id`、`description` 和有效正则表达式 `pattern`；`severity` 可选 `low`、`medium`、`high` 或 `critical`，`confidence` 为可选项。自定义规则是声明式 TOML，不会执行 Python 代码。扫描会遵循根目录及嵌套 `.gitignore` 和 `.promptignore`。`doctor` 会检查扫描预检输入，包括 `scan.exclude` 和根目录或嵌套 ignore 文件；显式指定但缺失的 `--baseline`，或无效/非普通文件形式的 ignore 输入，会返回退出码 2。
 
 ## 内置规则
 
@@ -159,7 +159,7 @@ confidence = 0.9
 
 ## 安全修复 Python 代码
 
-`promptrecon patch` 默认只预览建议变更，不会写入文件。它只处理值为字符串字面量的单行 Python 赋值。应用补丁时会保留已有的 UTF-8 BOM、换行符和权限，并拒绝符号链接和硬链接目标。请先检查差异，再决定是否添加 `--apply`：
+`promptrecon patch` 默认只预览建议变更，不会写入文件。它只处理值为字符串字面量的单行 Python 赋值。预览会保留完整的 Python 表达式、隐藏类型注解中的字符串字面量并移除真正的行尾注释；应用补丁时会保留原注解、注释、UTF-8 BOM、换行符和权限，并拒绝符号链接和硬链接目标。请先检查差异，再决定是否添加 `--apply`：
 
 ```bash
 promptrecon patch settings.py --line 12 --env-var SERVICE_TOKEN

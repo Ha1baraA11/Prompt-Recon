@@ -49,7 +49,7 @@ def git(path: Path, *args: str) -> None:
 
 def test_package_version_and_rule_catalog_resources() -> None:
     project = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]
-    assert promptrecon.__version__ == project["version"] == "1.1.2"
+    assert promptrecon.__version__ == project["version"] == "1.1.3"
     rule_resources = resources.files("promptrecon.rules")
     for name in ("providers.toml", "generic.toml"):
         assert rule_resources.joinpath(name).is_file()

@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.1.3 - 2026-12-15
+
+- Expanded prefixed quoted and unquoted credential detection across `.env`, YAML, JSON, TOML, and Python for `generic_secret` and `env_secret`.
+- Added a shared non-blocking regular-file reader to prevent FIFO and special-file hangs in config, baseline, and ignore reads; `.promptrecon.toml` now supports a UTF-8 BOM.
+- Added layered nested `.gitignore` and `.promptignore` evaluation for worktree scans, the Git index in `--staged`, and the current worktree snapshot in `--history`. Ignore files normalize UTF-8 BOMs, and Baseline `config_fingerprint` tracks the effective inputs.
+- Aligned `doctor` preflight checks with `scan`, including exit code 2 for an explicitly missing `--baseline`, invalid `scan.exclude`, or invalid/non-regular root and nested ignore files.
+- Fixed redacted Python patch previews to preserve complete expressions, strip only actual trailing comments, and redact string literals in type annotations; `--apply` preserves original annotations and comments.
+
 ## 1.1.2 - 2026-12-14
 
 - Reject non-regular baseline inputs before reading, including FIFO race protection, and have `doctor` report intact managed hooks that lack executable permission.
