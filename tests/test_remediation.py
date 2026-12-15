@@ -353,7 +353,7 @@ def test_legacy_snippet_must_select_exactly_one_line(tmp_path: Path):
 
 def test_cli_preview_is_redacted_and_read_only(tmp_path: Path):
     path = tmp_path / "settings.py"
-    raw_secret = "sensitive-demo-value-42"
+    raw_secret = "sensitive-demo-value-42"  # promptrecon: allow
     path.write_text(f'token = "{raw_secret}"\n', encoding="utf-8", newline="\n")  # promptrecon: allow
     path.chmod(0o640)
     original_bytes = path.read_bytes()
@@ -371,7 +371,7 @@ def test_cli_preview_is_redacted_and_read_only(tmp_path: Path):
 
 def test_diff_redacts_secret_retained_in_trailing_comment(tmp_path: Path):
     path = tmp_path / "settings.py"
-    raw_secret = "sensitive-demo-value-42"
+    raw_secret = "sensitive-demo-value-42"  # promptrecon: allow
     path.write_text(f'token = "{raw_secret}"  # {raw_secret}\n', encoding="utf-8", newline="\n")  # promptrecon: allow
 
     preview = plan_python_patch(path, line=1)

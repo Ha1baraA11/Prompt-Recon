@@ -174,6 +174,74 @@ def test_config_formats_detect_credentials(path: str, text: str, expected_rule: 
     assert [finding.rule_id for finding in findings] == [expected_rule]
 
 
+@pytest.mark.parametrize("key", ["API_KEY", "SERVICE_API_KEY", "DB_PASSWORD", "PRIVATE_TOKEN"])
+@pytest.mark.parametrize("quote", ["", '"', "'"])
+def test_env_credential_key_and_quote_combinations(key: str, quote: str) -> None:
+    value = "SyntheticCredential_" + key.lower() + "_1234"
+    text = f"{key}={quote}{value}{quote}"
+
+    findings = scan_content(text, builtin_rules(), ".env")
+
+    assert len(findings) == 1
+    assert findings[0].rule_id == ("env_secret" if not quote else "generic_secret")
+    assert findings[0].line == 1
+
+
+@pytest.mark.parametrize(
+    ("path", "text"),
+    [
+        (".env", 'export db_password="' + "ExportValue_12345678" + '"'),
+        (".env", "Service_Api_Key=" + "EnvPlainValue_12345678"),
+        ("settings.yaml", 'service-api-key: "' + "YamlQuoted_12345678" + '"'),
+        ("settings.yaml", "app.db_password: " + "YamlPlain_12345678"),
+        ("settings.json", '{"service_api_key": "' + "JsonValue_12345678" + '"}'),
+        ("settings.toml", 'db_password = "' + "TomlValue_12345678" + '"'),
+        ("settings.toml", 'app.db_password = "' + "DottedValue_12345678" + '"'),
+        ("settings.py", 'Service_Api_Key = "' + "PythonValue_12345678" + '"'),
+    ],
+)
+def test_prefixed_credentials_in_realistic_config_formats(path: str, text: str) -> None:
+    findings = scan_content(text, builtin_rules(), path)
+
+    assert len(findings) == 1
+    assert findings[0].rule_id in {"env_secret", "generic_secret"}
+
+
+def test_unannotated_lowercase_prefixed_python_assignment_is_detected() -> None:
+    text = "raw_" + "secret = " + '"' + "sensitive-demo-value-42" + '"'
+
+    findings = scan_content(text, builtin_rules(), "settings.py")
+
+    assert [finding.rule_id for finding in findings] == ["generic_secret"]
+
+
+def test_prefixed_credential_negatives_stay_filtered_when_quoted_or_unquoted() -> None:
+    negatives = [
+        ("SERVICE_NAME", "ordinary-service-value-12345"),
+        ("DB_HOST", "database.internal.example"),
+        ("TOKEN_TYPE", "BearerCredentialValue12345"),
+        ("PASSWORD_HINT", "HelpfulDocumentationString1234"),
+        ("notapassword", "LongCredentialValue123456"),
+        ("DB_PASSWORD", "changeme"),
+        ("PRIVATE_TOKEN", "your_api_key"),
+        ("API_KEY", "<secret>"),
+        ("SERVICE_API_KEY", "****"),
+        ("DB_PASSWORD", "$DB_PASSWORD"),
+        ("PRIVATE_TOKEN", "${PRIVATE_TOKEN}"),
+        ("API_KEY", "https://example.invalid/path/to/key"),
+        ("SERVICE_API_KEY", "/var/run/application/credential"),
+        ("DB_PASSWORD", "true"),
+        ("PRIVATE_TOKEN", "null"),
+    ]
+    text = "\n".join(
+        f"{key}={quoted}{value}{quoted}"
+        for key, value in negatives
+        for quoted in ("", '"')
+    )
+
+    assert scan_content(text, builtin_rules(), ".env") == []
+
+
 def test_compiled_rules_are_cached() -> None:
     pattern = r"cached-pattern-[A-Z]+"
 

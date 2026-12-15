@@ -18,6 +18,7 @@ from promptrecon.baseline import Baseline
 from promptrecon.context import baseline_owner_root, resolve_scan_context
 from promptrecon.core import scan_worktree
 from promptrecon.models import Rule, ScanOptions, Severity
+from promptrecon.rules.defaults import builtin_rules
 
 _REAL_RUN = subprocess.run
 _REAL_POPEN = subprocess.Popen
@@ -1323,3 +1324,62 @@ def test_modified_nonexecutable_managed_hook_keeps_protection_and_force_backup(
     backup = hook.with_name("pre-commit.bak")
     assert backup.read_bytes() == edited
     assert cli._managed_hook_status(hook.read_bytes()) == "intact"
+
+
+def test_all_env_key_quote_combinations_scan_in_worktree_staged_history_and_hook(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    root = _repo(tmp_path)
+    (root / "base.txt").write_text("clean\n", encoding="utf-8", newline="\n")
+    _commit(root, "initial clean repository")
+    keys = ("API_KEY", "SERVICE_API_KEY", "DB_PASSWORD", "PRIVATE_TOKEN")
+    quotes = ("", '"', "'")
+    lines = []
+    for key in keys:
+        for quote in quotes:
+            value = "SyntheticCredential_" + key.lower() + "_1234"
+            lines.append(f"{key}={quote}{value}{quote}")
+    payload = "\n".join(lines) + "\n"
+
+    (root / "history.env").write_text(payload, encoding="utf-8", newline="\n")
+    _commit(root, "add historical environment credentials")
+    (root / "staged.env").write_text(payload, encoding="utf-8", newline="\n")
+
+    options = _options(root)
+    rules = builtin_rules()
+    ignores = _ignore()
+    worktree = scan_worktree(options, rules, ignores)
+    assert len(worktree.findings) == 24
+
+    _git(root, "add", "staged.env")
+    staged = git_scanning.scan_staged(root, options, rules, ignores)
+    assert [(finding.path, finding.line) for finding in staged.findings] == [
+        ("staged.env", line) for line in range(1, 13)
+    ]
+
+    history = git_scanning.scan_history(root, options, rules, ignores)
+    assert [(finding.path, finding.line) for finding in history.findings] == [
+        ("history.env", line) for line in range(1, 13)
+    ]
+
+    monkeypatch.chdir(root)
+    assert _invoke_hook(["install"]) == 0
+    hook_env = {
+        **os.environ,
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_SYSTEM": os.devnull,
+        "GIT_CONFIG_NOSYSTEM": "1",
+    }
+    hook_result = _REAL_RUN(
+        ["git", "-c", "core.fsmonitor=false", "hook", "run", "pre-commit"],
+        cwd=root,
+        env=hook_env,
+        capture_output=True,
+        check=False,
+    )
+    assert hook_result.returncode == 1
+    hook_output = hook_result.stdout + hook_result.stderr
+    assert b"staged.env" in hook_output
+    assert b"REDACTED" in hook_output
+    secrets = ("SyntheticCredential_" + key.lower() + "_1234" for key in keys)
+    assert all(secret.encode() not in hook_output for secret in secrets)
