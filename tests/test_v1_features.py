@@ -32,6 +32,7 @@ from promptrecon.core import (
     is_scannable_bytes,
     load_ignore_patterns,
     match_content,
+    normalize_ignore_text,
     scan_content,
     scan_file,
     scan_worktree,
@@ -1693,6 +1694,98 @@ def test_partial_unverified_entry_survives_full_migration_until_observed_then_pr
     assert "stale=1" in capsys.readouterr().out
     assert cli_module.cmd_baseline(prune_args) == 0
     capsys.readouterr()
+
+
+def test_layered_ignore_precedence_and_root_anchoring(tmp_path: Path):
+    from promptrecon.core import read_worktree_ignore_file_texts
+
+    (tmp_path / "src" / "deep").mkdir(parents=True)
+    (tmp_path / "other").mkdir()
+    (tmp_path / ".gitignore").write_text("!keep.env\nblocked/\n", encoding="utf-8", newline="\n")
+    (tmp_path / "src" / ".gitignore").write_text("/local.env\nkeep.env\n", encoding="utf-8", newline="\n")
+    (tmp_path / "src" / ".promptignore").write_text("!keep.env\n", encoding="utf-8", newline="\n")
+    (tmp_path / "src" / "deep" / ".gitignore").write_text("keep.env\n", encoding="utf-8", newline="\n")
+    (tmp_path / "blocked" / "child").mkdir(parents=True)
+    (tmp_path / "blocked" / ".gitignore").write_text("!keep.env\n", encoding="utf-8", newline="\n")
+
+    matcher = build_ignore_spec(tmp_path, (), ignore_file_texts=read_worktree_ignore_file_texts(tmp_path))
+    assert matcher.match_file("src/local.env")
+    assert not matcher.match_file("other/local.env")
+    assert not matcher.match_file("local.env")
+    assert not matcher.match_file("src/keep.env")  # .promptignore overrides same-level .gitignore
+    assert matcher.match_file("src/deep/keep.env")  # deeper rule overrides outer negation
+    assert matcher.match_file("blocked/child/keep.env")  # ignored parents cannot be re-included
+
+    wildcard_dir = tmp_path / "wild"
+    wildcard_dir.mkdir()
+    (wildcard_dir / ".gitignore").write_text("*\n!keep.env\n", encoding="utf-8", newline="\n")
+    wild_matcher = build_ignore_spec(tmp_path, (), ignore_file_texts=read_worktree_ignore_file_texts(tmp_path))
+    assert not wild_matcher.match_file("wild/")
+    assert not wild_matcher.match_file("wild/keep.env")
+    assert wild_matcher.match_file("wild/drop.env")
+
+
+def test_ignore_bom_normalization_unicode_and_fingerprint(tmp_path: Path):
+    from promptrecon.cli import _config_fingerprint
+    from promptrecon.core import read_worktree_ignore_file_texts
+
+    nested = tmp_path / "資料"
+    nested.mkdir()
+    for directory in (tmp_path, nested):
+        for name in (".gitignore", ".promptignore"):
+            (directory / name).write_text("\ufeff秘密.env\r規則.env\r\n", encoding="utf-8", newline="")
+    texts = read_worktree_ignore_file_texts(tmp_path)
+    assert texts[".gitignore"].startswith("秘密.env\n")
+    assert texts["資料/.promptignore"].startswith("秘密.env\n")
+    assert normalize_ignore_text("\ufeffx\r\ny\rz") == "x\ny\nz"
+    matcher = build_ignore_spec(tmp_path, (), ignore_file_texts=texts)
+    assert matcher.match_file("資料/秘密.env")
+    assert not matcher.match_file("資料/普通.env")
+    config = load_config(tmp_path / "missing.toml")
+    clean_texts = {name: text for name, text in texts.items()}
+    bom_texts = {name: "\ufeff" + text for name, text in clean_texts.items()}
+    assert _config_fingerprint(config, tmp_path, bom_texts) == _config_fingerprint(config, tmp_path, clean_texts)
+
+
+def test_nested_ignore_fingerprint_change_protects_baseline(tmp_path: Path):
+    project = tmp_path / "project"
+    nested = project / "src"
+    nested.mkdir(parents=True)
+    _write_test_secret(nested / "sample.py")
+    ignore = nested / ".gitignore"
+    ignore.write_text("first.env\n", encoding="utf-8", newline="\n")
+    baseline_path = project / ".promptrecon.baseline.json"
+    assert _baseline_command("create", project, baseline_path).returncode == 0
+    original = set(json.loads(baseline_path.read_text(encoding="utf-8"))["entries"])
+    (nested / "sample.py").unlink()
+    ignore.write_text("second.env\n", encoding="utf-8", newline="\n")
+    before = baseline_path.read_bytes()
+    refused = _baseline_command("prune", project, baseline_path)
+    assert refused.returncode == 2
+    assert baseline_path.read_bytes() == before
+    updated = _baseline_command("update", project, baseline_path)
+    assert updated.returncode == 0
+    payload = json.loads(baseline_path.read_text(encoding="utf-8"))
+    assert original <= set(payload["entries"])
+    assert original <= set(payload.get("unverified_entries", []))
+
+
+@pytest.mark.parametrize("kind", ["invalid", "fifo"])
+def test_doctor_preflights_nested_ignore_files(tmp_path: Path, kind: str):
+    if kind == "fifo" and (os.name == "nt" or not hasattr(os, "mkfifo")):
+        pytest.skip("FIFOs are unavailable")
+    nested = tmp_path / "src"
+    nested.mkdir()
+    if kind == "invalid":
+        (nested / ".gitignore").write_text("[z-a]\n", encoding="utf-8", newline="\n")
+    else:
+        os.mkfifo(nested / ".gitignore")
+    result = subprocess.run(
+        [sys.executable, "-m", "promptrecon", "doctor", str(tmp_path)],
+        cwd=tmp_path, capture_output=True, text=True, timeout=5,
+    )
+    assert result.returncode == 2
+    assert "[ERROR] Ignore configuration" in result.stdout
 
 
 def test_v1_2_baseline_loader_rejects_unsafe_files_and_preserves_safe_links(

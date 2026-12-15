@@ -22,7 +22,7 @@ from . import __version__
 from .baseline import BaselineScope, compare_baseline, load_baseline, write_baseline, write_baseline_entries
 from .config import Config, load_config, load_config_bytes
 from .context import ScanContext, baseline_owner_root, resolve_scan_context
-from .core import build_ignore_spec, read_worktree_ignore_file_texts, scan_worktree
+from .core import build_ignore_spec, normalize_ignore_text, read_worktree_ignore_file_texts, scan_worktree
 from .git import (
     GitError,
     pre_commit_hook_path,
@@ -47,14 +47,14 @@ def _rules(config, rules_dir: str | None) -> tuple[Rule, ...]:
 
 def _config_fingerprint(config: Config, root: Path, ignore_texts: dict[str, str] | None = None) -> str:
     if ignore_texts is None:
-        ignore_texts = read_worktree_ignore_file_texts(root)
+        ignore_texts = read_worktree_ignore_file_texts(root, config.excludes)
     from .rules.defaults import builtin_rules
     def rule_data(rule: Rule) -> dict[str, object]:
         return {"id": rule.id, "description": rule.description, "pattern": rule.pattern,
                 "severity": rule.severity.value, "confidence": rule.confidence, "secret_group": rule.secret_group}
     builtin = sorted((rule_data(rule) for rule in builtin_rules()), key=lambda item: str(item["id"]))
     normalized_ignores = {
-        name: hashlib.sha256(text.replace("\r\n", "\n").replace("\r", "\n").encode("utf-8")).hexdigest()
+        name: hashlib.sha256(normalize_ignore_text(text).encode("utf-8")).hexdigest()
         for name, text in sorted(ignore_texts.items())
     }
     value = {"max_file_size": config.max_file_size, "excludes": list(config.excludes),
@@ -65,8 +65,8 @@ def _config_fingerprint(config: Config, root: Path, ignore_texts: dict[str, str]
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def _worktree_ignore_file_texts(root: Path) -> dict[str, str]:
-    return read_worktree_ignore_file_texts(root)
+def _worktree_ignore_file_texts(root: Path, excludes=()) -> dict[str, str]:
+    return read_worktree_ignore_file_texts(root, excludes)
 
 
 def _scan_with_rules(args: argparse.Namespace, *, use_baseline: bool = True) -> tuple[ScanResult, tuple[Rule, ...]]:
@@ -98,7 +98,7 @@ def _scan_with_rules(args: argparse.Namespace, *, use_baseline: bool = True) -> 
     baseline = load_baseline(Path(args.baseline), require_exists=True) if use_baseline and args.baseline else None
     options = ScanOptions(root=context.target, max_file_size=config.max_file_size, source=context.source, project_root=context.project_root)
     rules = _rules(config, args.rules_dir)
-    ignore_texts = staged_ignore_file_texts(context.project_root) if args.staged else _worktree_ignore_file_texts(context.project_root)
+    ignore_texts = staged_ignore_file_texts(context.project_root) if args.staged else _worktree_ignore_file_texts(context.project_root, config.excludes)
     args._scan_config = config
     args._scan_config_source = config_source
     args._scan_config_display_path = config_display_path
@@ -377,7 +377,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             print(f"[OK] Config: using defaults (no file at {config_path})")
 
     try:
-        ignore_texts = _worktree_ignore_file_texts(config_root)
+        ignore_texts = _worktree_ignore_file_texts(config_root, config.excludes)
         build_ignore_spec(config_root, config.excludes, ignore_file_texts=ignore_texts)
     except (OSError, ValueError) as exc:
         print(f"[ERROR] Ignore configuration: {exc}")

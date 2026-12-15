@@ -10,7 +10,8 @@ import os
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+from typing import Protocol
 
 import pathspec
 
@@ -188,41 +189,136 @@ def is_scannable_bytes(raw: bytes, max_file_size: int) -> bool:
     return len(raw) <= max_file_size and b"\0" not in raw[:4096]
 
 
+class IgnoreMatcher(Protocol):
+    """Small interface shared by pathspec and layered ignore matching."""
+
+    def match_file(self, file: str) -> bool: ...
+
+
+def normalize_ignore_text(text: str) -> str:
+    """Normalize Git ignore text without changing ordinary Unicode content."""
+    if text.startswith("\ufeff"):
+        text = text[1:]
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+class LayeredIgnoreMatcher:
+    """Evaluate project ignore files with Git's per-directory precedence."""
+
+    def __init__(self, root_patterns: Iterable[str], texts: dict[str, str]):
+        self.layers: dict[str, tuple[pathspec.PathSpec, ...]] = {"": (
+            pathspec.GitIgnoreSpec.from_lines(root_patterns),
+        )}
+        directories = sorted({PurePosixPath(name).parent.as_posix() for name in texts if "/" in name})
+        for directory in directories:
+            layer_specs: list[pathspec.PathSpec] = []
+            for filename in (".gitignore", ".promptignore"):
+                text = texts.get(f"{directory}/{filename}")
+                if text is not None:
+                    layer_specs.append(pathspec.GitIgnoreSpec.from_lines(normalize_ignore_text(text).splitlines()))
+            if layer_specs:
+                self.layers[directory] = tuple(layer_specs)
+        for filename in (".gitignore", ".promptignore"):
+            text = texts.get(filename)
+            if text is not None:
+                self.layers[""] += (pathspec.GitIgnoreSpec.from_lines(normalize_ignore_text(text).splitlines()),)
+        try:
+            for specs in self.layers.values():
+                for spec in specs:
+                    spec.check_file("__promptrecon_ignore_validation__")
+        except Exception as exc:
+            raise ValueError(f"invalid ignore pattern: {exc}") from exc
+
+    def _check(self, layer: str, path: str) -> bool | None:
+        ignored: bool | None = None
+        for spec in self.layers.get(layer, ()):
+            try:
+                result = spec.check_file(path)
+            except Exception as exc:
+                raise ValueError(f"invalid ignore pattern: {exc}") from exc
+            if result.include is not None:
+                ignored = result.include
+        return ignored
+
+    def match_file(self, file: str) -> bool:
+        path = file.replace("\\", "/").lstrip("/")
+        is_directory = path.endswith("/")
+        parts = path.rstrip("/").split("/") if path.rstrip("/") else []
+        # Git cannot re-include a descendant of an ignored parent directory.
+        for index in range(1, len(parts)):
+            ancestor = "/".join(parts[:index]) + "/"
+            ignored: bool | None = None
+            for layer in ("", *("/".join(parts[:depth]) for depth in range(1, index))):
+                relative = ancestor if not layer else ancestor[len(layer) + 1:]
+                result = self._check(layer, relative)
+                if result is not None:
+                    ignored = result
+            if ignored:
+                return True
+        ignored = None
+        layers = ("", *("/".join(parts[:depth]) for depth in range(1, len(parts))))
+        for layer in layers:
+            relative = path.rstrip("/") if not layer else path.rstrip("/")[len(layer) + 1:]
+            result = self._check(layer, relative + ("/" if is_directory else ""))
+            if result is not None:
+                ignored = result
+        return bool(ignored)
+
+
 def build_ignore_spec(
     root: Path,
     patterns: Iterable[str],
     *,
     ignore_file_texts: dict[str, str] | None = None,
-) -> pathspec.PathSpec:
+) -> IgnoreMatcher:
     combined = list(DEFAULT_IGNORES) + list(patterns)
-    texts = ignore_file_texts if ignore_file_texts is not None else read_worktree_ignore_file_texts(root)
-    for filename in (".gitignore", ".promptignore"):
-        text = texts.get(filename)
-        if text is not None:
-            combined.extend(text.splitlines())
+    texts = ignore_file_texts if ignore_file_texts is not None else read_worktree_ignore_file_texts(root, patterns)
     try:
-        return pathspec.GitIgnoreSpec.from_lines(combined)
+        normalized = {name: normalize_ignore_text(text) for name, text in texts.items()}
+        return LayeredIgnoreMatcher(combined, normalized)
     except Exception as exc:
         raise ValueError(f"invalid ignore pattern: {exc}") from exc
 
 
-def read_worktree_ignore_file_texts(root: Path) -> dict[str, str]:
-    """Read existing root ignore files as UTF-8 replacement text, rejecting special files."""
+def read_worktree_ignore_file_texts(root: Path, excludes: Iterable[str] = ()) -> dict[str, str]:
+    """Read layered ignore files top-down, pruning ignored directories safely."""
     result: dict[str, str] = {}
-    for filename in (".gitignore", ".promptignore"):
-        candidate = root / filename
-        try:
-            candidate.lstat()
-        except FileNotFoundError:
-            continue
-        except OSError as exc:
-            raise ValueError(f"cannot read ignore file {candidate}: {exc}") from exc
-        raw = read_regular_file_bytes(candidate)
-        result[filename] = raw.decode("utf-8", errors="replace")
+    base_patterns = list(DEFAULT_IGNORES) + list(excludes)
+    try:
+        matcher = LayeredIgnoreMatcher(base_patterns, result)
+    except Exception as exc:
+        raise ValueError(f"invalid ignore pattern: {exc}") from exc
+
+    def onerror(_exc: OSError) -> None:
+        return
+
+    for directory, dirnames, filenames in os.walk(root, topdown=True, followlinks=False, onerror=onerror):
+        current = Path(directory)
+        relative_dir = current.relative_to(root).as_posix()
+        layer = "" if relative_dir == "." else relative_dir
+        loaded_in_dir = False
+        for filename in (".gitignore", ".promptignore"):
+            if filename not in filenames:
+                continue
+            candidate = current / filename
+            try:
+                raw = read_regular_file_bytes(candidate)
+            except (OSError, ValueError) as exc:
+                raise ValueError(f"cannot read ignore file {candidate}: {exc}") from exc
+            key = filename if not layer else f"{layer}/{filename}"
+            result[key] = normalize_ignore_text(raw.decode("utf-8", errors="replace"))
+            loaded_in_dir = True
+        if loaded_in_dir:
+            try:
+                matcher = LayeredIgnoreMatcher(base_patterns, result)
+            except Exception as exc:
+                raise ValueError(f"invalid ignore pattern: {exc}") from exc
+        dirnames[:] = [name for name in dirnames if not (current / name).is_symlink()
+                       and not matcher.match_file(f"{layer}/{name}/" if layer else f"{name}/")]
     return result
 
 
-def scan_worktree(options: ScanOptions, rules: Iterable[Rule], ignore_spec: pathspec.PathSpec, baseline: Baseline | None = None) -> ScanResult:
+def scan_worktree(options: ScanOptions, rules: Iterable[Rule], ignore_spec: IgnoreMatcher, baseline: Baseline | None = None) -> ScanResult:
     target = options.root
     if not target.exists():
         raise ValueError(f"scan target does not exist: {target}")
@@ -316,7 +412,7 @@ def load_ignore_patterns(ignorefile: str = ".promptignore") -> list[str]:
     except FileNotFoundError:
         return list(DEFAULT_IGNORES)
     raw = read_regular_file_bytes(path)
-    return list(DEFAULT_IGNORES) + raw.decode("utf-8", errors="replace").splitlines()
+    return list(DEFAULT_IGNORES) + normalize_ignore_text(raw.decode("utf-8", errors="replace")).splitlines()
 
 
 def should_ignore(filepath: str, patterns: list[str]) -> bool:

@@ -16,7 +16,7 @@ import promptrecon.git as git_scanning
 from promptrecon import cli
 from promptrecon.baseline import Baseline
 from promptrecon.context import baseline_owner_root, resolve_scan_context
-from promptrecon.core import scan_worktree
+from promptrecon.core import build_ignore_spec, read_worktree_ignore_file_texts, scan_worktree
 from promptrecon.models import Rule, ScanOptions, Severity
 from promptrecon.rules.defaults import builtin_rules
 
@@ -1383,3 +1383,61 @@ def test_all_env_key_quote_combinations_scan_in_worktree_staged_history_and_hook
     assert b"REDACTED" in hook_output
     secrets = ("SyntheticCredential_" + key.lower() + "_1234" for key in keys)
     assert all(secret.encode() not in hook_output for secret in secrets)
+
+
+def test_nested_ignore_scopes_all_scan_modes_and_explicit_file(tmp_path: Path):
+    root = _repo(tmp_path)
+    (root / "src" / "nested").mkdir(parents=True)
+    (root / "src" / "other").mkdir()
+    (root / "other").mkdir()
+    (root / "src" / ".gitignore").write_text("nested/local.env\n", encoding="utf-8", newline="\n")
+    for relative in ("src/nested/local.env", "src/other/local.env", "other/local.env", "local.env"):
+        (root / relative).write_text(f"payload: {_secret()}\n", encoding="utf-8", newline="\n")
+    _git(root, "add", "-f", "src/nested/local.env", "src/other/local.env", "other/local.env", "local.env", "src/.gitignore")
+    _commit(root, "nested ignore scope")
+    for relative in ("src/nested/local.env", "src/other/local.env", "other/local.env", "local.env"):
+        (root / relative).write_text(f"payload: {_secret()}\nupdated\n", encoding="utf-8", newline="\n")
+    _git(root, "add", "-f", "src/nested/local.env", "src/other/local.env", "other/local.env", "local.env")
+
+    worktree_matcher = build_ignore_spec(root, (), ignore_file_texts=read_worktree_ignore_file_texts(root))
+    expected = {"local.env", "other/local.env", "src/other/local.env"}
+    options = _options(root)
+    assert {finding.path for finding in scan_worktree(options, _rules(), worktree_matcher).findings} == expected
+    sub_options = ScanOptions(root=root / "src", project_root=root)
+    assert {finding.path for finding in scan_worktree(sub_options, _rules(), worktree_matcher).findings} == {"src/other/local.env"}
+    explicit = scan_worktree(ScanOptions(root=root / "src/nested/local.env", project_root=root), _rules(), worktree_matcher)
+    assert {finding.path for finding in explicit.findings} == {"src/nested/local.env"}
+
+    staged_matcher = build_ignore_spec(
+        root, (), ignore_file_texts=git_scanning.staged_ignore_file_texts(root)
+    )
+    assert {finding.path for finding in git_scanning.scan_staged(root, options, _rules(), staged_matcher).findings} == expected
+    assert {finding.path for finding in git_scanning.scan_history(root, options, _rules(), worktree_matcher).findings} == expected
+
+    # The staged ignore snapshot is read from the index, even after a worktree edit.
+    (root / "src" / ".gitignore").write_text("*.env\n", encoding="utf-8", newline="\n")
+    staged_matcher = build_ignore_spec(root, (), ignore_file_texts=git_scanning.staged_ignore_file_texts(root))
+    assert {finding.path for finding in git_scanning.scan_staged(root, options, _rules(), staged_matcher).findings} == expected
+
+
+def test_staged_nested_ignore_text_normalizes_bom_and_unicode(tmp_path: Path):
+    root = _repo(tmp_path)
+    nested = root / "資料"
+    nested.mkdir()
+    (root / ".gitignore").write_text("\ufeff根.env\r\n", encoding="utf-8", newline="")
+    (root / ".promptignore").write_text("\ufeff根別名.env\r", encoding="utf-8", newline="")
+    (nested / ".gitignore").write_text("\ufeff秘密.env\r\n", encoding="utf-8", newline="")
+    (nested / ".promptignore").write_text("\ufeff別名.env\r", encoding="utf-8", newline="")
+    _git(root, "add", ".")
+    texts = git_scanning.staged_ignore_file_texts(root)
+    assert texts == {
+        ".gitignore": "根.env\n", ".promptignore": "根別名.env\n",
+        "資料/.gitignore": "秘密.env\n", "資料/.promptignore": "別名.env\n",
+    }
+
+    (nested / ".gitignore").write_text("", encoding="utf-8", newline="\n")
+    matcher = build_ignore_spec(root, (), ignore_file_texts=texts)
+    assert matcher.match_file("根.env")
+    assert matcher.match_file("根別名.env")
+    assert matcher.match_file("資料/秘密.env")
+    assert matcher.match_file("資料/別名.env")

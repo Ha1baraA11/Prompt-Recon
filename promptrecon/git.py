@@ -6,13 +6,11 @@ import os
 import subprocess
 import threading
 from collections.abc import Callable, Sequence
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import IO
 
-import pathspec
-
 from .baseline import Baseline
-from .core import build_finding, is_scannable_bytes, match_content, scan_content
+from .core import IgnoreMatcher, build_finding, is_scannable_bytes, match_content, normalize_ignore_text, scan_content
 from .models import Rule, ScanOptions, ScanResult
 
 
@@ -214,7 +212,7 @@ def _record_object_path(
     non_ignored_paths: dict[str, list[str]],
     ignored_paths: dict[str, list[str]],
     seen_pairs: set[tuple[str, str]],
-    ignore_spec: pathspec.PathSpec,
+    ignore_spec: IgnoreMatcher,
     object_id: str,
     path: str,
     target_rel: str | None,
@@ -240,7 +238,7 @@ def _add_tip_tree_paths(
     non_ignored_paths: dict[str, list[str]],
     ignored_paths: dict[str, list[str]],
     seen_pairs: set[tuple[str, str]],
-    ignore_spec: pathspec.PathSpec,
+    ignore_spec: IgnoreMatcher,
     target_rel: str | None,
     target_is_file: bool,
 ) -> None:
@@ -367,12 +365,33 @@ def read_staged_blob(root: Path, path: str) -> bytes | None:
 
 def staged_ignore_file_texts(root: Path) -> dict[str, str]:
     """Read ignore files from the index, omitting files absent from it."""
-    texts: dict[str, str] = {}
-    for name in (".gitignore", ".promptignore"):
-        raw = read_staged_blob(root, name)
-        if raw is not None:
-            texts[name] = raw.decode("utf-8", errors="replace")
-    return texts
+    listing = _git(root, "ls-files", "--stage", "-z")
+    staged: list[tuple[str, str]] = []
+    object_ids: list[str] = []
+    for entry in listing.split(b"\0"):
+        if not entry:
+            continue
+        header, separator, encoded_path = entry.partition(b"\t")
+        fields = header.split()
+        name = encoded_path.decode("utf-8", errors="surrogateescape")
+        if (separator and len(fields) == 3 and fields[0] in (b"100644", b"100755")
+                and fields[2] == b"0" and PurePosixPath(name).name in (".gitignore", ".promptignore")):
+            oid = fields[1].decode("ascii")
+            staged.append((name, oid))
+            object_ids.append(oid)
+    blobs = _batch_read_blobs(root, object_ids)
+    return {name: normalize_ignore_text(blobs[oid].decode("utf-8", errors="replace")) for name, oid in staged}
+
+
+def _batch_read_blobs(root: Path, object_ids: Sequence[str]) -> dict[str, bytes]:
+    """Read requested blob objects with one git cat-file --batch process."""
+    blobs: dict[str, bytes] = {}
+    if object_ids:
+        def collect(_index: int, oid: str, kind: str, _size: int, raw: bytes) -> None:
+            if kind == "blob":
+                blobs[oid] = raw
+        _stream_cat_file(root, object_ids, collect)
+    return blobs
 
 
 def _staged_target_is_file(root: Path, target_rel: str | None) -> bool:
@@ -445,7 +464,7 @@ def scan_staged(
     root: Path,
     options: ScanOptions,
     rules: tuple[Rule, ...],
-    ignore_spec: pathspec.PathSpec,
+    ignore_spec: IgnoreMatcher,
     baseline: Baseline | None = None,
 ) -> ScanResult:
     root = repo_root(root)
@@ -566,7 +585,7 @@ def scan_history(
     root: Path,
     options: ScanOptions,
     rules: tuple[Rule, ...],
-    ignore_spec: pathspec.PathSpec,
+    ignore_spec: IgnoreMatcher,
     baseline: Baseline | None = None,
     ref: str = "--all",
 ) -> ScanResult:
