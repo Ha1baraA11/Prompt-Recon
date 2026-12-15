@@ -363,8 +363,24 @@ def read_staged_blob(root: Path, path: str) -> bytes | None:
     return _git(root, "cat-file", "blob", object_id.decode("ascii"))
 
 
-def staged_ignore_file_texts(root: Path) -> dict[str, str]:
-    """Read ignore files from the index, omitting files absent from it."""
+def _ignore_path_in_scope(name: str, target_rel: str | None) -> bool:
+    if not target_rel or target_rel == ".":
+        return True
+    scope = target_rel.replace("\\", "/").strip("/")
+    if not scope or scope == ".":
+        return True
+    parent = PurePosixPath(name).parent.as_posix()
+    layer = "" if parent == "." else parent
+    return (
+        layer == ""
+        or scope == layer
+        or scope.startswith(f"{layer}/")
+        or layer.startswith(f"{scope}/")
+    )
+
+
+def staged_ignore_file_texts(root: Path, *, target_rel: str | None = None) -> dict[str, str]:
+    """Read in-scope ignore files from the index, omitting files absent from it."""
     listing = _git(root, "ls-files", "--stage", "-z")
     staged: list[tuple[str, str]] = []
     object_ids: list[str] = []
@@ -374,8 +390,14 @@ def staged_ignore_file_texts(root: Path) -> dict[str, str]:
         header, separator, encoded_path = entry.partition(b"\t")
         fields = header.split()
         name = encoded_path.decode("utf-8", errors="surrogateescape")
-        if (separator and len(fields) == 3 and fields[0] in (b"100644", b"100755")
-                and fields[2] == b"0" and PurePosixPath(name).name in (".gitignore", ".promptignore")):
+        if (
+            separator
+            and len(fields) == 3
+            and fields[0] in (b"100644", b"100755")
+            and fields[2] == b"0"
+            and PurePosixPath(name).name in (".gitignore", ".promptignore")
+            and _ignore_path_in_scope(name, target_rel)
+        ):
             oid = fields[1].decode("ascii")
             staged.append((name, oid))
             object_ids.append(oid)

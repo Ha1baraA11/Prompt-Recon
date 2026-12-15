@@ -1997,3 +1997,199 @@ def test_unverified_entries_remain_protected_until_a_full_scan_observes_them(
     promoted = json.loads(baseline_path.read_text(encoding="utf-8"))
     assert protected <= set(promoted["entries"])
     assert not (protected & set(promoted.get("unverified_entries", [])))
+
+
+def test_targeted_scan_and_doctor_ignore_unrelated_invalid_or_fifo_ignore_files(tmp_path: Path):
+    project = tmp_path / "project"
+    (project / "src").mkdir(parents=True)
+    (project / "other" / "sub").mkdir(parents=True)
+    (project / "pruned" / "deep").mkdir(parents=True)
+    (project / ".promptrecon.toml").write_text("", encoding="utf-8", newline="\n")
+    (project / ".gitignore").write_text("pruned/\n", encoding="utf-8", newline="\n")
+    (project / "src" / ".gitignore").write_text("[z-a]\n", encoding="utf-8", newline="\n")
+    (project / "pruned" / "deep" / ".gitignore").write_text("[z-a]\n", encoding="utf-8", newline="\n")
+    if os.name != "nt" and hasattr(os, "mkfifo"):
+        (project / "fifo_dir").mkdir()
+        os.mkfifo(project / "fifo_dir" / ".gitignore")
+    (project / "other" / ".gitignore").write_text("*.env\n!keep.env\n", encoding="utf-8", newline="\n")
+    secret_line = "SERVICE_API_KEY=" + '"' + "TargetedSecret_" + "12345678" + '"\n'
+    (project / "other" / "keep.env").write_text(secret_line, encoding="utf-8", newline="\n")
+    (project / "other" / "sub" / "ignored.env").write_text(secret_line, encoding="utf-8", newline="\n")
+    (project / "pruned" / "deep" / "direct.env").write_text(secret_line, encoding="utf-8", newline="\n")
+
+    single = subprocess.run(
+        [sys.executable, "-m", "promptrecon", "scan", str(project / "other" / "sub" / "ignored.env"), "--format", "json", "--output", "-"],
+        cwd=tmp_path, capture_output=True, text=True, timeout=5,
+    )
+    assert single.returncode == 1, single.stderr
+    assert [item["path"] for item in json.loads(single.stdout)["findings"]] == ["other/sub/ignored.env"]
+
+    pruned_single = subprocess.run(
+        [sys.executable, "-m", "promptrecon", "scan", str(project / "pruned" / "deep" / "direct.env"), "--format", "json", "--output", "-"],
+        cwd=tmp_path, capture_output=True, text=True, timeout=5,
+    )
+    assert pruned_single.returncode == 1, pruned_single.stderr
+    assert [item["path"] for item in json.loads(pruned_single.stdout)["findings"]] == ["pruned/deep/direct.env"]
+
+    subdir = subprocess.run(
+        [sys.executable, "-m", "promptrecon", "scan", str(project / "other"), "--format", "json", "--output", "-"],
+        cwd=tmp_path, capture_output=True, text=True, timeout=5,
+    )
+    assert subdir.returncode == 1, subdir.stderr
+    assert [item["path"] for item in json.loads(subdir.stdout)["findings"]] == ["other/keep.env"]
+
+    pruned_subdir = subprocess.run(
+        [sys.executable, "-m", "promptrecon", "scan", str(project / "pruned" / "deep")],
+        cwd=tmp_path, capture_output=True, text=True, timeout=5,
+    )
+    assert pruned_subdir.returncode == 0, pruned_subdir.stderr
+
+    for doctor_target in (project / "other" / "keep.env", project / "other"):
+        doctor = subprocess.run(
+            [sys.executable, "-m", "promptrecon", "doctor", str(doctor_target)],
+            cwd=tmp_path, capture_output=True, text=True, timeout=5,
+        )
+        assert doctor.returncode == 0, doctor.stdout + doctor.stderr
+        assert "[OK] Ignore configuration: valid" in doctor.stdout
+
+    full_scan = subprocess.run(
+        [sys.executable, "-m", "promptrecon", "scan", str(project)],
+        cwd=tmp_path, capture_output=True, text=True, timeout=5,
+    )
+    assert full_scan.returncode == 2
+    full_doctor = subprocess.run(
+        [sys.executable, "-m", "promptrecon", "doctor", str(project)],
+        cwd=tmp_path, capture_output=True, text=True, timeout=5,
+    )
+    assert full_doctor.returncode == 2
+    assert "[ERROR] Ignore configuration" in full_doctor.stdout
+
+
+@pytest.mark.parametrize("ignore_name", [".gitignore", ".promptignore"])
+def test_report_output_protects_nested_ignore_files_without_creating_directories(
+    tmp_path: Path, ignore_name: str
+):
+    project = tmp_path / "project"
+    sub = project / "sub"
+    sub.mkdir(parents=True)
+    (sub / "clean.py").write_text("x = 1\n", encoding="utf-8", newline="\n")
+
+    # 1. Nonexistent file inside existing subdir
+    missing = sub / ignore_name
+    res = subprocess.run(
+        [sys.executable, "-m", "promptrecon", "scan", str(project), "--format", "json", "--output", str(missing)],
+        cwd=tmp_path, capture_output=True, text=True, timeout=5,
+    )
+    assert res.returncode == 2
+    assert not missing.exists()
+
+    # 2. Nonexistent multi-level subdir: refused without creating empty parent directories
+    nested_missing = project / "future" / "deep" / ignore_name
+    res = subprocess.run(
+        [sys.executable, "-m", "promptrecon", "scan", str(project), "--format", "json", "--output", str(nested_missing)],
+        cwd=tmp_path, capture_output=True, text=True, timeout=5,
+    )
+    assert res.returncode == 2
+    assert not (project / "future").exists()
+
+    # 3. Path alias with ..
+    alias = project / "sub" / ".." / "sub" / ignore_name
+    res = subprocess.run(
+        [sys.executable, "-m", "promptrecon", "scan", str(project), "--format", "json", "--output", str(alias)],
+        cwd=tmp_path, capture_output=True, text=True, timeout=5,
+    )
+    assert res.returncode == 2
+    assert not missing.exists()
+
+    # 4. Existing empty and non-empty nested ignore files
+    missing.write_text("", encoding="utf-8", newline="\n")
+    res = subprocess.run(
+        [sys.executable, "-m", "promptrecon", "scan", str(project), "--format", "json", "--output", str(missing)],
+        cwd=tmp_path, capture_output=True, text=True, timeout=5,
+    )
+    assert res.returncode == 2
+    assert missing.read_text(encoding="utf-8") == ""
+
+    missing.write_text("*.tmp\n", encoding="utf-8", newline="\n")
+    res = subprocess.run(
+        [sys.executable, "-m", "promptrecon", "scan", str(project), "--format", "json", "--output", str(missing)],
+        cwd=tmp_path, capture_output=True, text=True, timeout=5,
+    )
+    assert res.returncode == 2
+    assert missing.read_text(encoding="utf-8") == "*.tmp\n"
+
+    # 5. Symlinked parent directory outside project pointing into project/sub
+    outside_link = tmp_path / "outside-link"
+    try:
+        outside_link.symlink_to(sub, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        outside_link = None
+    if outside_link is not None:
+        via_link = outside_link / "new_child" / ignore_name
+        res = subprocess.run(
+            [sys.executable, "-m", "promptrecon", "scan", str(project), "--format", "json", "--output", str(via_link)],
+            cwd=tmp_path, capture_output=True, text=True, timeout=5,
+        )
+        assert res.returncode == 2
+        assert not (sub / "new_child").exists()
+
+    # 6. Ordinary report outside the project still succeeds
+    outside_report = tmp_path / "outside-report.json"
+    res = subprocess.run(
+        [sys.executable, "-m", "promptrecon", "scan", str(project), "--format", "json", "--output", str(outside_report)],
+        cwd=tmp_path, capture_output=True, text=True, timeout=5,
+    )
+    assert res.returncode == 0
+    assert outside_report.is_file()
+
+
+def test_full_scan_pipeline_compiles_layered_ignores_linearly_without_rebuilding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import pathspec as pathspec_module
+
+    project = tmp_path / "mono"
+    project.mkdir()
+    (project / ".promptrecon.toml").write_text("", encoding="utf-8", newline="\n")
+    (project / ".gitignore").write_text("*.log\n", encoding="utf-8", newline="\n")
+    count = 60
+    for index in range(count):
+        sub = project / f"pkg_{index:03d}"
+        sub.mkdir()
+        (sub / ".gitignore").write_text(f"ignored_{index}.tmp\n", encoding="utf-8", newline="\n")
+        (sub / "app.py").write_text("value = 1\n", encoding="utf-8", newline="\n")
+
+    compile_calls = 0
+    real_from_lines = pathspec_module.GitIgnoreSpec.from_lines
+
+    def counting_from_lines(*args, **kwargs):
+        nonlocal compile_calls
+        compile_calls += 1
+        return real_from_lines(*args, **kwargs)
+
+    monkeypatch.setattr(pathspec_module.GitIgnoreSpec, "from_lines", classmethod(lambda cls, *a, **k: counting_from_lines(*a, **k)))
+
+    # Full CLI scan pipeline: 1 base spec + 1 root .gitignore + 60 nested .gitignore = 62 (O(n), zero rebuilds)
+    args = argparse.Namespace(
+        directory=str(project), path=None, config=None, baseline=None, staged=False,
+        history=False, ref="--all", rules_dir=None,
+    )
+    result, _ = cli_module._scan_with_rules(args)
+    assert result.scanned_files == 1 + count * 2
+    assert compile_calls == 1 + 1 + count
+
+    # Full doctor preflight: same linear 1 + 1 + 60 = 62
+    compile_calls = 0
+    doctor_args = argparse.Namespace(path=str(project), config=None, baseline=None)
+    assert cli_module.cmd_doctor(doctor_args) == 0
+    assert compile_calls == 1 + 1 + count
+
+    # Targeted subdirectory scan: only 1 base + 1 root + 1 target dir = 3 (59 sibling dirs untouched)
+    compile_calls = 0
+    sub_args = argparse.Namespace(
+        directory=str(project / "pkg_005"), path=None, config=None, baseline=None, staged=False,
+        history=False, ref="--all", rules_dir=None,
+    )
+    sub_result, _ = cli_module._scan_with_rules(sub_args)
+    assert sub_result.scanned_files == 2
+    assert compile_calls == 3

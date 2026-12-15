@@ -118,7 +118,7 @@ Baseline v2 会记录扫描范围，并兼容读取没有范围元数据的 v1 �
 
 首次部分 `update` 会让尚未初始化或 v1 baseline 暂不记录范围，因此后续完整工作树 `update` 可以写入 `worktree/.` 范围及配置指纹。迁移旧 baseline 时，先前标记为未验证的条目会继续受到保护，直到完整扫描实际观察到它们。
 
-默认文件是 `.promptrecon.baseline.json`；可用 `--baseline path/to/baseline.json` 指定其他路径。显式指定的配置或 baseline 文件必须存在且有效；路径缺失会作为输入错误报告，不会静默回退到默认值。Baseline v2 还会记录有效配置和 ignore 文件的指纹。如果该指纹缺失或不匹配，或者存在无法验证的超大文件，`prune` 会被阻止。Baseline 命令也可以通过 `--staged` 或 `--history --ref main` 扫描暂存内容或 Git 历史。根目录及嵌套 `.gitignore`、`.promptignore` 会按目录分层生效：工作树扫描使用当前文件，暂存扫描使用 Git 索引快照，历史扫描使用当前工作树快照。暂存扫描未指定 `--config` 时，会从 Git 索引读取 `.promptrecon.toml`、`.gitignore` 和 `.promptignore`，未暂存的文件改动不会影响暂存扫描结果。Ignore 文件会规范化 UTF-8 BOM；扫描文本也会统一处理 UTF-8 BOM 和 LF、CRLF、CR 换行，使匹配、允许列表、行号和指纹保持一致。
+默认文件是 `.promptrecon.baseline.json`；可用 `--baseline path/to/baseline.json` 指定其他路径。显式指定的配置或 baseline 文件必须存在且有效；路径缺失会作为输入错误报告，不会静默回退到默认值。Baseline v2 还会记录有效配置和 ignore 文件的指纹。如果该指纹缺失或不匹配，或者存在无法验证的超大文件，`prune` 会被阻止。Baseline 命令也可以通过 `--staged` 或 `--history --ref main` 扫描暂存内容或 Git 历史。根目录及嵌套 `.gitignore`、`.promptignore` 会按目录分层并限定到当前扫描目标生效：工作树扫描使用当前文件，暂存扫描使用 Git 索引快照，历史扫描使用当前工作树快照。暂存扫描未指定 `--config` 时，会从 Git 索引读取 `.promptrecon.toml`、`.gitignore` 和 `.promptignore`，未暂存的文件改动不会影响暂存扫描结果。Ignore 文件会规范化 UTF-8 BOM；扫描文本也会统一处理 UTF-8 BOM 和 LF、CRLF、CR 换行，使匹配、允许列表、行号和指纹保持一致。
 
 ## 配置
 
@@ -172,7 +172,7 @@ promptrecon patch settings.py --line 12 --env-var SERVICE_TOKEN --apply
 
 `promptrecon hook install` 和 `uninstall` 会遵循 Git 配置的 `core.hooksPath`，也支持链接工作树中的 hooks 路径。托管 hook 会通过 SHA-256 摘要验证；已修改或不安全的 hook 会被保留，强制安装会先创建不覆盖旧文件的备份，再原子替换。符号链接、特殊文件和多硬链接文件会被拒绝。共享 hook 会在运行时根据当前工作树解析扫描上下文。历史扫描会跟踪重命名和合并提交（包括冲突解决），不会把删除提交归因为引入提交。
 
-Baseline 写入会拒绝符号链接和硬链接，但只读操作仍可检查符号链接路径。报告输出会保护项目保留路径，`scan.max_file_size` 上限为 1 GiB。详细诊断会说明配置来自 Git 索引、配置文件还是内置默认值。
+Baseline 写入会拒绝符号链接和硬链接，但只读操作仍可检查符号链接路径。报告输出会保护项目保留路径（包括项目内各级目录的 `.gitignore` 与 `.promptignore`），`scan.max_file_size` 上限为 1 GiB。详细诊断会说明配置来自 Git 索引、配置文件还是内置默认值。
 
 ## GitHub Actions 与 SARIF
 

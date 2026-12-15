@@ -2,10 +2,11 @@
 
 ## 1.1.3 - 2026-12-15
 
-- Expanded prefixed quoted and unquoted credential detection across `.env`, YAML, JSON, TOML, and Python for `generic_secret` and `env_secret`.
+- Expanded prefixed quoted and unquoted credential detection across `.env`, YAML, JSON, TOML, and Python for `generic_secret` and `env_secret`, including values containing opposite quotes, backslash escapes, and consecutive backslashes without bleeding across fields or matching string-concatenation templates.
 - Added a shared non-blocking regular-file reader to prevent FIFO and special-file hangs in config, baseline, and ignore reads; `.promptrecon.toml` now supports a UTF-8 BOM.
-- Added layered nested `.gitignore` and `.promptignore` evaluation for worktree scans, the Git index in `--staged`, and the current worktree snapshot in `--history`. Ignore files normalize UTF-8 BOMs, and Baseline `config_fingerprint` tracks the effective inputs.
-- Aligned `doctor` preflight checks with `scan`, including exit code 2 for an explicitly missing `--baseline`, invalid `scan.exclude`, or invalid/non-regular root and nested ignore files.
+- Added layered nested `.gitignore` and `.promptignore` evaluation for worktree scans, the Git index in `--staged`, and the current worktree snapshot in `--history`. Ignore loading is scoped to the requested scan or `doctor` target, compiles each effective ignore file once incrementally in O(n) time, normalizes UTF-8 BOMs, and updates Baseline `config_fingerprint` consistently.
+- Protected nested `.gitignore` and `.promptignore` paths at every directory level inside the scanned project (including nonexistent nested subdirectories and path aliases) from `--output` report writes without creating empty directories.
+- Aligned `doctor` preflight checks with `scan`, including exit code 2 for an explicitly missing `--baseline`, invalid `scan.exclude`, or invalid/non-regular in-scope ignore files.
 - Fixed redacted Python patch previews to preserve complete expressions, strip only actual trailing comments, and redact string literals in type annotations; `--apply` preserves original annotations and comments.
 
 ## 1.1.2 - 2026-12-14

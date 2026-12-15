@@ -447,6 +447,17 @@ def render_report(
         if ".git" in destination_resolved.parts or ".git" in destination.parts:
             raise ValueError(f"refusing to write report inside a .git directory: {destination}")
 
+        resolved_protected_roots = tuple(root.resolve() for root in protected_roots)
+        reserved_ignore_names = {".gitignore", ".promptignore"}
+        if (
+            destination_resolved.name in reserved_ignore_names
+            or destination.name in reserved_ignore_names
+        ) and any(
+            destination_resolved.is_relative_to(root) or destination_parent_name.is_relative_to(root)
+            for root in resolved_protected_roots
+        ):
+            raise ValueError(f"refusing to overwrite protected input/state file: {destination}")
+
         candidate_cache: dict[Path, tuple[Path, os.stat_result | None]] = {}
         parent_cache: dict[Path, Path] = {}
         for candidate in always_protected_paths:
@@ -495,7 +506,7 @@ def render_report(
 
         matches_protected_path = any(matches_protected(candidate) for candidate in protected_paths)
         within_protected_root = destination_exists and any(
-            destination_resolved.is_relative_to(root.resolve()) for root in protected_roots
+            destination_resolved.is_relative_to(root) for root in resolved_protected_roots
         )
         if matches_protected_path or within_protected_root:
             # A report reached through an alias is still an input file. Only

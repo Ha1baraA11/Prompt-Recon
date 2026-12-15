@@ -1491,3 +1491,55 @@ def test_staged_nested_ignore_text_normalizes_bom_and_unicode(tmp_path: Path):
     assert matcher.match_file("根別名.env")
     assert matcher.match_file("資料/秘密.env")
     assert matcher.match_file("資料/別名.env")
+
+
+def test_scoped_staged_and_history_ignore_unrelated_invalid_gitignore(tmp_path: Path):
+    root = _repo(tmp_path)
+    (root / "src").mkdir()
+    (root / "other" / "deep").mkdir(parents=True)
+    (root / "src" / ".gitignore").write_text("[z-a]\n", encoding="utf-8", newline="\n")
+    (root / "other" / ".gitignore").write_text("skip.env\n", encoding="utf-8", newline="\n")
+    (root / "other" / "deep" / ".gitignore").write_text("deep.env\n", encoding="utf-8", newline="\n")
+    secret_line = "SERVICE_API_KEY=" + '"' + "ScopedGitSecret_" + "12345678" + '"\n'
+    (root / "other" / "keep.env").write_text(secret_line, encoding="utf-8", newline="\n")
+    (root / "other" / "skip.env").write_text(secret_line, encoding="utf-8", newline="\n")
+    _git(root, "add", "-f", "src/.gitignore", "other/.gitignore", "other/deep/.gitignore", "other/keep.env", "other/skip.env")
+    _commit(root, "add scoped git ignore fixtures")
+    (root / "other" / "keep.env").write_text(secret_line + "v=2\n", encoding="utf-8", newline="\n")
+    (root / "other" / "skip.env").write_text(secret_line + "v=2\n", encoding="utf-8", newline="\n")
+    _git(root, "add", "-f", "other/keep.env", "other/skip.env")
+
+    assert set(git_scanning.staged_ignore_file_texts(root, target_rel="other")) == {
+        "other/.gitignore",
+        "other/deep/.gitignore",
+    }
+    assert set(git_scanning.staged_ignore_file_texts(root, target_rel="other/keep.env")) == {
+        "other/.gitignore",
+    }
+
+    env = {
+        **os.environ,
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_SYSTEM": os.devnull,
+        "GIT_CONFIG_NOSYSTEM": "1",
+    }
+    for mode_args in (["--staged"], ["--history", "--ref", "HEAD"]):
+        scoped = _REAL_RUN(
+            [sys.executable, "-m", "promptrecon", "scan", str(root / "other"), *mode_args, "--format", "json", "--output", "-"],
+            cwd=tmp_path, env=env, capture_output=True, text=True, timeout=10,
+        )
+        assert scoped.returncode == 1, scoped.stderr
+        assert [item["path"] for item in json.loads(scoped.stdout)["findings"]] == ["other/keep.env"]
+
+        explicit = _REAL_RUN(
+            [sys.executable, "-m", "promptrecon", "scan", str(root / "other" / "skip.env"), *mode_args, "--format", "json", "--output", "-"],
+            cwd=tmp_path, env=env, capture_output=True, text=True, timeout=10,
+        )
+        assert explicit.returncode == 1, explicit.stderr
+        assert [item["path"] for item in json.loads(explicit.stdout)["findings"]] == ["other/skip.env"]
+
+    full_staged = _REAL_RUN(
+        [sys.executable, "-m", "promptrecon", "scan", str(root), "--staged"],
+        cwd=tmp_path, env=env, capture_output=True, text=True, timeout=10,
+    )
+    assert full_staged.returncode == 2

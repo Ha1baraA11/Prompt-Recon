@@ -22,7 +22,13 @@ from . import __version__
 from .baseline import BaselineScope, compare_baseline, load_baseline, write_baseline, write_baseline_entries
 from .config import Config, load_config, load_config_bytes
 from .context import ScanContext, baseline_owner_root, resolve_scan_context
-from .core import build_ignore_spec, normalize_ignore_text, read_worktree_ignore_file_texts, scan_worktree
+from .core import (
+    build_ignore_spec,
+    load_worktree_ignores,
+    normalize_ignore_text,
+    read_worktree_ignore_file_texts,
+    scan_worktree,
+)
 from .git import (
     GitError,
     pre_commit_hook_path,
@@ -36,6 +42,8 @@ from .models import Rule, ScanOptions, ScanResult, Severity
 from .remediation import apply_python_patch, plan_python_patch
 from .reporters import render_report
 from .rules.defaults import builtin_rules
+
+_DEFAULT_BUILD_IGNORE_SPEC = build_ignore_spec
 
 
 def _rules(config, rules_dir: str | None) -> tuple[Rule, ...]:
@@ -64,9 +72,6 @@ def _config_fingerprint(config: Config, root: Path, ignore_texts: dict[str, str]
              "ignore_digests": normalized_ignores}
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
-
-def _worktree_ignore_file_texts(root: Path, excludes=()) -> dict[str, str]:
-    return read_worktree_ignore_file_texts(root, excludes)
 
 
 def _scan_with_rules(args: argparse.Namespace, *, use_baseline: bool = True) -> tuple[ScanResult, tuple[Rule, ...]]:
@@ -98,17 +103,33 @@ def _scan_with_rules(args: argparse.Namespace, *, use_baseline: bool = True) -> 
     baseline = load_baseline(Path(args.baseline), require_exists=True) if use_baseline and args.baseline else None
     options = ScanOptions(root=context.target, max_file_size=config.max_file_size, source=context.source, project_root=context.project_root)
     rules = _rules(config, args.rules_dir)
-    ignore_texts = staged_ignore_file_texts(context.project_root) if args.staged else _worktree_ignore_file_texts(context.project_root, config.excludes)
+    scope_rel = None if context.relative_target == "." else context.relative_target
+    if args.staged:
+        ignore_texts = staged_ignore_file_texts(context.project_root, target_rel=scope_rel)
+        ignore_spec = build_ignore_spec(
+            context.project_root,
+            list(config.excludes),
+            ignore_file_texts=ignore_texts,
+        )
+    else:
+        ignore_texts, prebuilt_spec = load_worktree_ignores(
+            context.project_root,
+            config.excludes,
+            target_rel=scope_rel,
+        )
+        if build_ignore_spec is _DEFAULT_BUILD_IGNORE_SPEC:
+            ignore_spec = prebuilt_spec
+        else:
+            ignore_spec = build_ignore_spec(
+                context.project_root,
+                list(config.excludes),
+                ignore_file_texts=ignore_texts,
+            )
     args._scan_config = config
     args._scan_config_source = config_source
     args._scan_config_display_path = config_display_path
     args._scan_config_state = config_state
     args._scan_ignore_texts = ignore_texts
-    ignore_spec = build_ignore_spec(
-        context.project_root,
-        list(config.excludes),
-        ignore_file_texts=ignore_texts,
-    )
     git_root = context.project_root
     if args.staged:
         result = scan_staged(git_root, options, rules, ignore_spec, baseline)
@@ -376,9 +397,9 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         else:
             print(f"[OK] Config: using defaults (no file at {config_path})")
 
+    doctor_scope = None if context is None or context.relative_target == "." else context.relative_target
     try:
-        ignore_texts = _worktree_ignore_file_texts(config_root, config.excludes)
-        build_ignore_spec(config_root, config.excludes, ignore_file_texts=ignore_texts)
+        load_worktree_ignores(config_root, config.excludes, target_rel=doctor_scope)
     except (OSError, ValueError) as exc:
         print(f"[ERROR] Ignore configuration: {exc}")
         errors += 1
