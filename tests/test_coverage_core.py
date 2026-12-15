@@ -262,7 +262,7 @@ def test_cli_doctor_repository_hooks_git_and_invalid_inputs(
     assert invoke(["doctor", str(outside)]) == 2
     assert "Baseline" in capsys.readouterr().out
     bad_baseline.unlink()
-    assert invoke(["doctor", str(outside), "--baseline", str(outside / "missing.json")]) == 0
+    assert invoke(["doctor", str(outside), "--baseline", str(outside / "missing.json")]) == 2
     assert "explicitly configured file does not exist" in capsys.readouterr().out
     assert invoke(["doctor", str(outside / "missing")]) == 2
     assert "does not exist" in capsys.readouterr().out

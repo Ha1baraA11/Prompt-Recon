@@ -14,6 +14,7 @@ if sys.version_info >= (3, 11):
 else:  # pragma: no cover - Python 3.10
     tomllib = importlib.import_module("tomli")
 
+from .fileio import read_regular_file_bytes
 from .models import Rule, Severity
 
 MAX_CONFIG_FILE_SIZE = min(1024 * 1024 * 1024, sys.maxsize - 1)
@@ -79,12 +80,18 @@ def parse_rule_table(
 
 
 def load_config(path: Path | None, *, require_exists: bool = False) -> Config:
-    if path is None or not path.exists():
+    if path is None:
         if require_exists:
             raise ValueError(f"config does not exist: {path}")
         return Config()
     try:
-        return load_config_bytes(path.read_bytes(), str(path))
+        return load_config_bytes(read_regular_file_bytes(path), str(path))
+    except ValueError:
+        if not path.exists() and not path.is_symlink():
+            if require_exists:
+                raise ValueError(f"config does not exist: {path}") from None
+            return Config()
+        raise
     except OSError as exc:
         raise ValueError(f"invalid config {path}: {exc}") from exc
 
@@ -92,7 +99,7 @@ def load_config(path: Path | None, *, require_exists: bool = False) -> Config:
 def load_config_bytes(data: bytes, source: str = "<config>") -> Config:
     """Parse and validate TOML configuration bytes from any trusted source."""
     try:
-        raw = tomllib.loads(data.decode("utf-8"))
+        raw = tomllib.loads(data.decode("utf-8-sig"))
     except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
         raise ValueError(f"invalid config {source}: {exc}") from exc
     scan = raw.get("scan", {})

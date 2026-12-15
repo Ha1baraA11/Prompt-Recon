@@ -15,6 +15,7 @@ from pathlib import Path
 import pathspec
 
 from .baseline import Baseline
+from .fileio import read_regular_file_bytes
 from .models import Finding, Rule, ScanOptions, ScanResult
 
 DEFAULT_IGNORES = (".git/", ".venv/", "venv/", "__pycache__/", "node_modules/", ".promptrecon.baseline.json", ".promptrecon.toml")
@@ -194,16 +195,31 @@ def build_ignore_spec(
     ignore_file_texts: dict[str, str] | None = None,
 ) -> pathspec.PathSpec:
     combined = list(DEFAULT_IGNORES) + list(patterns)
+    texts = ignore_file_texts if ignore_file_texts is not None else read_worktree_ignore_file_texts(root)
     for filename in (".gitignore", ".promptignore"):
-        if ignore_file_texts is not None:
-            text = ignore_file_texts.get(filename)
-            if text is not None:
-                combined.extend(text.splitlines())
-        else:
-            candidate = root / filename
-            if candidate.is_file():
-                combined.extend(candidate.read_text(encoding="utf-8", errors="replace").splitlines())
-    return pathspec.GitIgnoreSpec.from_lines(combined)
+        text = texts.get(filename)
+        if text is not None:
+            combined.extend(text.splitlines())
+    try:
+        return pathspec.GitIgnoreSpec.from_lines(combined)
+    except Exception as exc:
+        raise ValueError(f"invalid ignore pattern: {exc}") from exc
+
+
+def read_worktree_ignore_file_texts(root: Path) -> dict[str, str]:
+    """Read existing root ignore files as UTF-8 replacement text, rejecting special files."""
+    result: dict[str, str] = {}
+    for filename in (".gitignore", ".promptignore"):
+        candidate = root / filename
+        try:
+            candidate.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise ValueError(f"cannot read ignore file {candidate}: {exc}") from exc
+        raw = read_regular_file_bytes(candidate)
+        result[filename] = raw.decode("utf-8", errors="replace")
+    return result
 
 
 def scan_worktree(options: ScanOptions, rules: Iterable[Rule], ignore_spec: pathspec.PathSpec, baseline: Baseline | None = None) -> ScanResult:
@@ -295,9 +311,12 @@ def scan_worktree(options: ScanOptions, rules: Iterable[Rule], ignore_spec: path
 # Compatibility adapters retained for callers from 0.x.
 def load_ignore_patterns(ignorefile: str = ".promptignore") -> list[str]:
     path = Path(ignorefile)
-    if not path.exists():
+    try:
+        path.lstat()
+    except FileNotFoundError:
         return list(DEFAULT_IGNORES)
-    return list(DEFAULT_IGNORES) + path.read_text(encoding="utf-8", errors="replace").splitlines()
+    raw = read_regular_file_bytes(path)
+    return list(DEFAULT_IGNORES) + raw.decode("utf-8", errors="replace").splitlines()
 
 
 def should_ignore(filepath: str, patterns: list[str]) -> bool:

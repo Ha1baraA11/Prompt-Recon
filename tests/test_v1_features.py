@@ -2,9 +2,11 @@ import argparse
 import io
 import json
 import os
+import socket
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from urllib.parse import quote
@@ -1169,6 +1171,123 @@ def test_config_loads_data_only_rule(tmp_path: Path):
     loaded = load_config(config)
     assert loaded.excludes == ("generated/",)
     assert loaded.rules[0].id == "internal"
+
+
+def test_config_accepts_utf8_bom(tmp_path: Path):
+    config = tmp_path / ".promptrecon.toml"
+    config.write_bytes(b"\xef\xbb\xbf[scan]\nexclude = [\"generated/\"]\n")
+    assert load_config(config).excludes == ("generated/",)
+
+
+@pytest.mark.parametrize("kind", ["fifo", "fifo-symlink", "socket", "dangling", "directory"])
+def test_cli_config_special_files_fail_without_blocking(tmp_path: Path, kind: str):
+    if kind.startswith("fifo") and (os.name == "nt" or not hasattr(os, "mkfifo")):
+        pytest.skip("FIFOs are unavailable")
+    if kind == "socket" and (os.name == "nt" or not hasattr(socket, "AF_UNIX")):
+        pytest.skip("Unix sockets are unavailable")
+    base_dir = Path(tempfile.mkdtemp(prefix="pr", dir="/tmp")) if kind == "socket" else tmp_path
+    config = base_dir / ".promptrecon.toml"
+    if kind.startswith("fifo"):
+        os.mkfifo(config)
+        if kind == "fifo-symlink":
+            link = tmp_path / "config-link"
+            link.symlink_to(config)
+            config = link
+    elif kind == "socket":
+        sock = socket.socket(socket.AF_UNIX)
+        sock.bind(str(config))
+    elif kind == "dangling":
+        try:
+            config.symlink_to(tmp_path / "missing-config")
+        except (OSError, NotImplementedError):
+            pytest.skip("symlinks are unavailable")
+    else:
+        config.mkdir()
+
+    commands = [
+        ["doctor", str(base_dir), "--config", str(config)],
+        ["rules", "list", "--config", str(config)],
+        ["scan", str(base_dir), "--config", str(config)],
+        ["baseline", "create", str(base_dir), "--config", str(config)],
+    ]
+    try:
+        for command in commands:
+            result = subprocess.run(
+                [sys.executable, "-m", "promptrecon", *command],
+                cwd=tmp_path, capture_output=True, text=True, timeout=5,
+            )
+            assert result.returncode == 2, (command, result.stdout, result.stderr)
+    finally:
+        if kind == "socket":
+            sock.close()
+            config.unlink(missing_ok=True)
+            base_dir.rmdir()
+
+
+def test_regular_config_symlink_works_across_cli_commands(tmp_path: Path):
+    config = tmp_path / "real.toml"
+    config.write_text("[scan]\nexclude = [\"generated/\"]\n", encoding="utf-8", newline="\n")
+    link = tmp_path / ".promptrecon.toml"
+    try:
+        link.symlink_to(config)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks are unavailable")
+    for command in (
+        ["doctor", str(tmp_path)],
+        ["rules", "list"],
+        ["scan", str(tmp_path)],
+        ["baseline", "create", str(tmp_path)],
+    ):
+        result = subprocess.run(
+            [sys.executable, "-m", "promptrecon", *command],
+            cwd=tmp_path, capture_output=True, text=True, timeout=5,
+        )
+        assert result.returncode == 0, (command, result.stdout, result.stderr)
+
+
+@pytest.mark.parametrize("filename", [".gitignore", ".promptignore"])
+def test_doctor_preflights_ignore_rules(tmp_path: Path, filename: str):
+    (tmp_path / filename).write_text("[z-a]\n", encoding="utf-8", newline="\n")
+    result = subprocess.run(
+        [sys.executable, "-m", "promptrecon", "doctor", str(tmp_path)],
+        cwd=tmp_path, capture_output=True, text=True, timeout=5,
+    )
+    assert result.returncode == 2
+    assert "[ERROR] Ignore configuration" in result.stdout
+
+
+def test_doctor_rejects_nonregular_ignore_file(tmp_path: Path):
+    if os.name == "nt" or not hasattr(os, "mkfifo"):
+        pytest.skip("FIFOs are unavailable")
+    os.mkfifo(tmp_path / ".gitignore")
+    result = subprocess.run(
+        [sys.executable, "-m", "promptrecon", "doctor", str(tmp_path)],
+        cwd=tmp_path, capture_output=True, text=True, timeout=5,
+    )
+    assert result.returncode == 2
+    assert "[ERROR] Ignore configuration" in result.stdout
+
+
+def test_scan_reports_invalid_ignore_rules_cleanly(tmp_path: Path):
+    (tmp_path / ".promptignore").write_text("[z-a]\n", encoding="utf-8", newline="\n")
+    result = subprocess.run(
+        [sys.executable, "-m", "promptrecon", "scan", str(tmp_path)],
+        cwd=tmp_path, capture_output=True, text=True, timeout=5,
+    )
+    assert result.returncode == 2
+    assert "Traceback" not in result.stderr
+
+
+def test_doctor_preflights_scan_excludes(tmp_path: Path):
+    (tmp_path / ".promptrecon.toml").write_text(
+        "[scan]\nexclude = [\"[z-a]\"]\n", encoding="utf-8", newline="\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-m", "promptrecon", "doctor", str(tmp_path)],
+        cwd=tmp_path, capture_output=True, text=True, timeout=5,
+    )
+    assert result.returncode == 2
+    assert "[ERROR] Ignore configuration" in result.stdout
 
 
 def test_config_rejects_invalid_values(tmp_path: Path):

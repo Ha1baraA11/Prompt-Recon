@@ -22,7 +22,7 @@ from . import __version__
 from .baseline import BaselineScope, compare_baseline, load_baseline, write_baseline, write_baseline_entries
 from .config import Config, load_config, load_config_bytes
 from .context import ScanContext, baseline_owner_root, resolve_scan_context
-from .core import build_ignore_spec, scan_worktree
+from .core import build_ignore_spec, read_worktree_ignore_file_texts, scan_worktree
 from .git import (
     GitError,
     pre_commit_hook_path,
@@ -47,11 +47,7 @@ def _rules(config, rules_dir: str | None) -> tuple[Rule, ...]:
 
 def _config_fingerprint(config: Config, root: Path, ignore_texts: dict[str, str] | None = None) -> str:
     if ignore_texts is None:
-        ignore_texts = {}
-        for name in (".gitignore", ".promptignore"):
-            path = root / name
-            if path.is_file():
-                ignore_texts[name] = path.read_text(encoding="utf-8", errors="replace")
+        ignore_texts = read_worktree_ignore_file_texts(root)
     from .rules.defaults import builtin_rules
     def rule_data(rule: Rule) -> dict[str, object]:
         return {"id": rule.id, "description": rule.description, "pattern": rule.pattern,
@@ -70,11 +66,7 @@ def _config_fingerprint(config: Config, root: Path, ignore_texts: dict[str, str]
 
 
 def _worktree_ignore_file_texts(root: Path) -> dict[str, str]:
-    return {
-        name: (root / name).read_text(encoding="utf-8", errors="replace")
-        for name in (".gitignore", ".promptignore")
-        if (root / name).is_file()
-    }
+    return read_worktree_ignore_file_texts(root)
 
 
 def _scan_with_rules(args: argparse.Namespace, *, use_baseline: bool = True) -> tuple[ScanResult, tuple[Rule, ...]]:
@@ -384,6 +376,15 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         else:
             print(f"[OK] Config: using defaults (no file at {config_path})")
 
+    try:
+        ignore_texts = _worktree_ignore_file_texts(config_root)
+        build_ignore_spec(config_root, config.excludes, ignore_file_texts=ignore_texts)
+    except (OSError, ValueError) as exc:
+        print(f"[ERROR] Ignore configuration: {exc}")
+        errors += 1
+    else:
+        print("[OK] Ignore configuration: valid")
+
     baseline_path = context.baseline_path if context is not None else (Path(args.baseline) if args.baseline else config_root / ".promptrecon.baseline.json")
     try:
         baseline = load_baseline(baseline_path)
@@ -394,7 +395,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         if baseline_path.exists():
             print(f"[OK] Baseline {baseline_path}: {len(baseline.entries)} entries")
         elif args.baseline:
-            print(f"[WARN] Baseline {baseline_path}: explicitly configured file does not exist")
+            print(f"[ERROR] Baseline {baseline_path}: explicitly configured file does not exist")
+            errors += 1
         else:
             print(f"[OK] Baseline: not configured ({baseline_path} does not exist)")
 
