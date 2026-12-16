@@ -1,7 +1,7 @@
 [[rule]]
 id = "generic_secret"
 description = "Hard-coded credential assignment"
-pattern = '''(?:export[ \t]+)?(?:"(?:[A-Za-z0-9_.-]*[_.-])?(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|client[_-]?secret|private[_-]?key|auth[_-]?token|bearer[_-]?token)"|'(?:[A-Za-z0-9_.-]*[_.-])?(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|client[_-]?secret|private[_-]?key|auth[_-]?token|bearer[_-]?token)'|(?<![A-Za-z0-9_.'"-])(?:[A-Za-z0-9_.-]*[_.-])?(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|client[_-]?secret|private[_-]?key|auth[_-]?token|bearer[_-]?token))(?![A-Za-z0-9_.-])\s*[:=]\s*(["'])(?!(?:\\[^\r\n])*\$)((?:\\[^\r\n]|(?!\1)[^\\\r\n]){8,})\1(?![ \t]*\+)'''
+pattern = '''(?:export[ \t]+)?(?:"(?:[A-Za-z0-9_.-]*[_.-])?(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|client[_-]?secret|private[_-]?key|auth[_-]?token|bearer[_-]?token)"|'(?:[A-Za-z0-9_.-]*[_.-])?(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|client[_-]?secret|private[_-]?key|auth[_-]?token|bearer[_-]?token)'|(?<![A-Za-z0-9_.'"-])(?:[A-Za-z0-9_.-]*[_.-])?(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|client[_-]?secret|private[_-]?key|auth[_-]?token|bearer[_-]?token))(?![A-Za-z0-9_.-])\s*[:=]\s*(["'])(?!(?:\\[^\r\n])*\$)(?!(?:(?!\1)[^\\\r\n]){0,7}\1)((?<=")(?:\\[^\r\n]|[^"\\\r\n]){4,}|(?<=')(?:\\\\|\\[^'\\\r\n]|[^'\\\r\n]){4,}|(?<=')(?:\\[^\r\n]|[^'\\\r\n]){4,}(?='(?![ \t]*\+)(?=(?:[^'\\\r\n]|\\[^\r\n])*(?:'(?:[^'\\\r\n]|\\[^\r\n])*'(?:[^'\\\r\n]|\\[^\r\n])*)*\r?$))|(?<=')[^'\r\n]{8,}(?='[ \t]*(?:[#;,}\])]|\r?$)))\1(?![ \t]*\+)'''
 severity = "medium"
 confidence = 0.7
 secret_group = 2

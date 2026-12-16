@@ -321,3 +321,128 @@ def test_compiled_rules_are_cached() -> None:
     second = _compile_rule(pattern)
 
     assert first is second
+
+
+@pytest.mark.parametrize("backslash_count", range(5))
+def test_generic_secret_detects_toml_literal_backslashes_with_toml_parser(
+    backslash_count: int,
+) -> None:
+    try:
+        import tomllib
+    except ModuleNotFoundError:  # pragma: no cover - Python 3.10
+        import tomli as tomllib
+
+    value = "literal-value" + "\\" * backslash_count
+    source_value = "'" + value + "'"
+    assignment = "pass" + "word" + " = "
+    documents = [
+        (assignment + source_value + " # trailing comment", "password"),
+        ("{ " + assignment + source_value + " }", "password"),
+    ]
+
+    for text, key in documents:
+        parsed = tomllib.loads(text) if text.startswith("password") else tomllib.loads("entry = " + text)
+        expected = parsed[key] if key in parsed else parsed["entry"][key]
+        matches = match_content(text, builtin_rules())
+
+        assert expected == value
+        assert len(matches) == 1
+        assert matches[0].rule.id == "generic_secret"
+        assert matches[0].secret == expected
+
+
+@pytest.mark.parametrize("punctuation", [",", ";", "#", ")", "]", "}"])
+def test_generic_secret_keeps_escaped_single_quote_values_before_punctuation(
+    punctuation: str,
+) -> None:
+    value = "credential" + "\\'" + punctuation + "more_secret"
+    key = "api" + "_key"
+    text = "connect(" + key + "='" + value + "', user='alice')"
+
+    matches = match_content(text, builtin_rules())
+
+    assert len(matches) == 1
+    assert matches[0].rule.id == "generic_secret"
+    assert matches[0].secret == value
+
+
+@pytest.mark.parametrize(
+    ("prefix", "backslash_count", "expected"),
+    [
+        ("123456", 1, False),
+        ("12345", 2, False),
+        ("1234", 3, False),
+        ("123", 4, False),
+        ("", 7, False),
+        ("1234567", 1, True),
+        ("123456", 2, True),
+        ("12345", 3, True),
+        ("1234", 4, True),
+        ("", 8, True),
+    ],
+)
+def test_generic_secret_uses_exact_character_length_with_trailing_backslashes(
+    prefix: str, backslash_count: int, expected: bool,
+) -> None:
+    value = prefix + "\\" * backslash_count
+    text = "password = '" + value + "'"
+
+    matches = match_content(text, builtin_rules())
+
+    assert bool(matches) is expected
+    if expected:
+        assert len(matches) == 1
+        assert matches[0].secret == value
+
+
+def test_generic_secret_regex_groups_and_field_boundaries() -> None:
+    rule = next(rule for rule in builtin_rules() if rule.id == "generic_secret")
+    expression = _compile_rule(rule.pattern)
+    short_value = "brief" + "\\"
+    ordinary_value = "ordinary-description-value"
+    key = "api" + "_key"
+    text = "{ " + key + " = '" + short_value + "', desc = '" + ordinary_value + "' }"
+
+    assert expression.groups == 2
+    assert rule.secret_group == 2
+    assert match_content(text, builtin_rules()) == []
+
+    unterminated_double_quote = key + ' = "' + "credential" + "\\"
+    assert match_content(unterminated_double_quote, builtin_rules()) == []
+
+
+def test_generic_secret_unterminated_and_escaped_quote_stress_is_linear() -> None:
+    import time
+
+    key = "api" + "_key"
+    unterminated = key + ' = "' + "x" * 20_000
+    unterminated_backslashes = key + " = '" + ("\\\\" * 10_000)
+    repeated_escaped_quotes = key + " = '" + ("x\\'" * 5_000)
+    repeated_escaped_commas = key + " = '" + ("\\'," * 5_000) + "'"
+    started = time.perf_counter()
+
+    assert match_content(unterminated, builtin_rules()) == []
+    assert match_content(unterminated_backslashes, builtin_rules()) == []
+    assert match_content(repeated_escaped_quotes, builtin_rules()) == []
+    assert len(match_content(repeated_escaped_commas, builtin_rules())) == 1
+    assert time.perf_counter() - started < 1.0
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ('{"' + "api" + '_key": "' + "secret" + '_value", "note": "don\'t fail"}', "secret" + "_value"),
+        ("api" + '_key = "' + "secret" + "_value\" # it's a comment", "secret" + "_value"),
+        ("pass" + "word = '" + "literal" + "-value' # don't share this", "literal" + "-value"),
+        ("pass" + "word = '" + "literal" + "-value\\\\' # don't share this", "literal" + "-value\\\\"),
+        ("api" + "_key = '" + "secret" + "_value', note = \"don't share\"", "secret" + "_value"),
+    ],
+)
+def test_generic_secret_allows_trailing_apostrophes_on_same_line(
+    text: str, expected: str,
+) -> None:
+    matches = match_content(text, builtin_rules())
+
+    assert len(matches) == 1
+    assert matches[0].rule.id == "generic_secret"
+    assert matches[0].secret == expected

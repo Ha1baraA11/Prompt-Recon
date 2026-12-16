@@ -120,6 +120,8 @@ def match_content(content: str | bytes, rules: Iterable[Rule]) -> list[ContentMa
             secret = match.group(rule.secret_group) if rule.secret_group is not None else match.group(0)
             if secret is None or start == -1 or end <= start:
                 continue
+            if rule.id == "generic_secret" and len(secret) < 8:
+                continue
             line = bisect.bisect_right(line_starts, start)
             if rule.id == "high_entropy" and (_entropy(secret) < 4.2 or len(set(secret)) < 10):
                 continue
