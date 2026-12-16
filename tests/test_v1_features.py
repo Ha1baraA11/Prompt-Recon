@@ -2193,3 +2193,111 @@ def test_full_scan_pipeline_compiles_layered_ignores_linearly_without_rebuilding
     sub_result, _ = cli_module._scan_with_rules(sub_args)
     assert sub_result.scanned_files == 2
     assert compile_calls == 3
+
+
+def test_staged_and_worktree_fingerprints_ignore_pruned_nested_text_changes(tmp_path: Path):
+    import subprocess as subprocess_module
+
+    from promptrecon.config import Config
+
+    project = tmp_path / "project"
+    project.mkdir()
+    env = {
+        **os.environ,
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_SYSTEM": os.devnull,
+        "GIT_CONFIG_NOSYSTEM": "1",
+    }
+
+    def git(*args: str) -> None:
+        result = subprocess_module.run(
+            ["git", "-c", "core.fsmonitor=false", *args],
+            cwd=project, env=env, capture_output=True, check=False,
+        )
+        assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
+
+    git("init", "-q", "-b", "main")
+    git("config", "user.name", "Prompt Recon Test")
+    git("config", "user.email", "promptrecon@example.invalid")
+    (project / ".promptignore").write_text("bad/\n", encoding="utf-8", newline="\n")
+    (project / "bad").mkdir()
+    nested = project / "bad" / ".promptignore"
+    nested.write_text("first-rule\n", encoding="utf-8", newline="\n")
+    git("add", "-f", ".promptignore", "bad/.promptignore")
+    git("commit", "-qm", "add layered ignores")
+
+    config = Config()
+
+    def fingerprints() -> tuple[str, str]:
+        work_args = argparse.Namespace(
+            directory=str(project), path=None, config=None, baseline=None, staged=False,
+            history=False, ref="--all", rules_dir=None,
+        )
+        cli_module._scan_with_rules(work_args, use_baseline=False)
+        staged_args = argparse.Namespace(
+            directory=str(project), path=None, config=None, baseline=None, staged=True,
+            history=False, ref="--all", rules_dir=None,
+        )
+        cli_module._scan_with_rules(staged_args, use_baseline=False)
+        assert set(staged_args._scan_ignore_texts) == {".promptignore"}
+        return (
+            cli_module._config_fingerprint(config, project, work_args._scan_ignore_texts),
+            cli_module._config_fingerprint(staged_args._scan_config, project, staged_args._scan_ignore_texts),
+        )
+
+    first = fingerprints()
+    assert first[0] == first[1]
+    nested.write_text("[z-a]\n", encoding="utf-8", newline="\n")
+    git("add", "-f", "bad/.promptignore")
+    second = fingerprints()
+    assert second == first
+
+
+def test_directory_ignore_paths_rejected_across_scan_and_doctor_scopes(tmp_path: Path):
+    env = {
+        **os.environ,
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_SYSTEM": os.devnull,
+        "GIT_CONFIG_NOSYSTEM": "1",
+    }
+
+    def invoke(project: Path, command: str, target: Path) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, "-m", "promptrecon", command, str(target)],
+            cwd=tmp_path, env=env, capture_output=True, text=True, timeout=10,
+        )
+
+    cases = ("root-dir", "nested-dir", "root-symlink", "nested-symlink", "pruned-dir")
+    for case in cases:
+        project = tmp_path / case
+        project.mkdir()
+        (project / ".promptrecon.toml").write_text("", encoding="utf-8", newline="\n")
+        (project / "nested").mkdir()
+        (project / "nested" / "file.txt").write_text("safe\n", encoding="utf-8", newline="\n")
+        if case == "root-dir":
+            (project / ".gitignore").mkdir()
+        elif case == "nested-dir":
+            (project / "nested" / ".promptignore").mkdir()
+        elif case.endswith("symlink"):
+            link = project / (".gitignore" if case == "root-symlink" else "nested/.promptignore")
+            try:
+                link.symlink_to(project / "nested", target_is_directory=True)
+            except (OSError, NotImplementedError):
+                continue
+        else:
+            (project / ".promptignore").write_text("pruned/\n", encoding="utf-8", newline="\n")
+            (project / "pruned").mkdir()
+            (project / "pruned" / ".gitignore").mkdir()
+
+        if case == "pruned-dir":
+            assert invoke(project, "scan", project).returncode == 0
+            assert invoke(project, "doctor", project).returncode == 0
+            assert invoke(project, "scan", project / "pruned").returncode == 0
+            assert invoke(project, "doctor", project / "pruned").returncode == 0
+            continue
+
+        targets = (project, project / "nested", project / "nested" / "file.txt")
+        for command in ("scan", "doctor"):
+            for target in targets:
+                result = invoke(project, command, target)
+                assert result.returncode == 2, (case, command, target, result.stderr)

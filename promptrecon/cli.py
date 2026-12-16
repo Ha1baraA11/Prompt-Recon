@@ -23,6 +23,7 @@ from .baseline import BaselineScope, compare_baseline, load_baseline, write_base
 from .config import Config, load_config, load_config_bytes
 from .context import ScanContext, baseline_owner_root, resolve_scan_context
 from .core import (
+    LayeredIgnoreMatcher,
     build_ignore_spec,
     load_worktree_ignores,
     normalize_ignore_text,
@@ -111,6 +112,8 @@ def _scan_with_rules(args: argparse.Namespace, *, use_baseline: bool = True) -> 
             list(config.excludes),
             ignore_file_texts=ignore_texts,
         )
+        if isinstance(ignore_spec, LayeredIgnoreMatcher):
+            ignore_texts = dict(ignore_spec.loaded_texts)
     else:
         ignore_texts, prebuilt_spec = load_worktree_ignores(
             context.project_root,

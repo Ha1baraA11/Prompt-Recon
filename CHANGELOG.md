@@ -8,6 +8,7 @@
 - Protected nested `.gitignore` and `.promptignore` paths at every directory level inside the scanned project (including nonexistent nested subdirectories and path aliases) from `--output` report writes without creating empty directories.
 - Aligned `doctor` preflight checks with `scan`, including exit code 2 for an explicitly missing `--baseline`, invalid `scan.exclude`, or invalid/non-regular in-scope ignore files.
 - Fixed redacted Python patch previews to preserve complete expressions, strip only actual trailing comments, and redact string literals in type annotations; `--apply` preserves original annotations and comments.
+- Fixed TOML literal backslash, escaped-quote-before-punctuation, and exact 8-character credential detection cases. Nested staged ignore files now prune top-down and produce worktree-consistent Baseline `config_fingerprint` values; directory and symlink-to-directory `.gitignore` / `.promptignore` paths are rejected consistently.
 
 ## 1.1.2 - 2026-12-14
 

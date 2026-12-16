@@ -1543,3 +1543,78 @@ def test_scoped_staged_and_history_ignore_unrelated_invalid_gitignore(tmp_path: 
         cwd=tmp_path, env=env, capture_output=True, text=True, timeout=10,
     )
     assert full_staged.returncode == 2
+
+
+def test_layered_ignore_prunes_nested_texts_top_down_and_allows_reinclusion(tmp_path: Path):
+    from promptrecon.core import LayeredIgnoreMatcher
+
+    matcher = LayeredIgnoreMatcher(
+        (),
+        {
+            ".promptignore": "bad/\n",
+            "bad/.promptignore": "[z-a]\n",
+            "bad/deep/nested/.promptignore": "[z-a]\n",
+            "outer/.gitignore": "inner/\n",
+            "outer/inner/.promptignore": "[z-a]\n",
+        },
+    )
+    assert set(matcher.loaded_texts) == {".promptignore", "outer/.gitignore"}
+    assert matcher.match_file("bad/file.env")
+    assert matcher.match_file("bad/deep/nested/file.env")
+    assert matcher.match_file("outer/inner/file.env")
+
+    reincluded = LayeredIgnoreMatcher(
+        (),
+        {
+            ".gitignore": "bad/\n",
+            ".promptignore": "!bad/\n",
+            "bad/.promptignore": "*.env\n!keep.env\n",
+        },
+    )
+    assert "bad/.promptignore" in reincluded.loaded_texts
+    assert reincluded.match_file("bad/other.env")
+    assert not reincluded.match_file("bad/keep.env")
+
+    root = _repo(tmp_path)
+    (root / "bad" / "deep").mkdir(parents=True)
+    (root / "src").mkdir()
+    (root / ".promptignore").write_text("bad/\n", encoding="utf-8", newline="\n")
+    (root / "bad" / ".promptignore").write_text("[z-a]\n", encoding="utf-8", newline="\n")
+    (root / "bad" / "deep" / ".promptignore").write_text("[z-a]\n", encoding="utf-8", newline="\n")
+    secret_line = "SERVICE_API_KEY=" + '"' + "StagedPruneSecret_" + "12345678" + '"\n'
+    (root / "src" / "test.env").write_text(secret_line, encoding="utf-8", newline="\n")
+    _git(root, "add", "-f", ".promptignore", "bad/.promptignore", "bad/deep/.promptignore", "src/test.env")
+
+    env = {
+        **os.environ,
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_SYSTEM": os.devnull,
+        "GIT_CONFIG_NOSYSTEM": "1",
+    }
+    for cli_args in (
+        ["scan", str(root), "--format", "json", "--output", "-"],
+        ["scan", str(root), "--staged", "--format", "json", "--output", "-"],
+        ["scan", str(root / "src"), "--staged", "--format", "json", "--output", "-"],
+        ["scan", str(root / "src" / "test.env"), "--staged", "--format", "json", "--output", "-"],
+    ):
+        proc = _REAL_RUN(
+            [sys.executable, "-m", "promptrecon", *cli_args],
+            cwd=tmp_path, env=env, capture_output=True, text=True, timeout=10,
+        )
+        assert proc.returncode == 1, (cli_args, proc.stderr)
+        assert [item["path"] for item in json.loads(proc.stdout)["findings"]] == ["src/test.env"]
+
+    doctor = _REAL_RUN(
+        [sys.executable, "-m", "promptrecon", "doctor", str(root)],
+        cwd=tmp_path, env=env, capture_output=True, text=True, timeout=10,
+    )
+    assert doctor.returncode == 0, doctor.stderr
+
+
+def test_staged_ignore_file_reader_keeps_one_listing_and_one_batch_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    calls: list[str] = []
+    monkeypatch.setattr(git_scanning, "_git", lambda root, *args: calls.append("ls-files") or b"")
+    monkeypatch.setattr(git_scanning, "_batch_read_blobs", lambda root, object_ids: calls.append("batch") or {})
+
+    assert git_scanning.staged_ignore_file_texts(tmp_path) == {}
+    assert calls == ["ls-files", "batch"]

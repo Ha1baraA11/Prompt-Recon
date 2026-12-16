@@ -221,18 +221,29 @@ class LayeredIgnoreMatcher:
         self.layers: dict[str, tuple[pathspec.PathSpec, ...]] = {
             "": (_compile_ignore_spec(root_patterns),),
         }
+        self.loaded_texts: dict[str, str] = {}
         if not texts:
             return
         for filename in (".gitignore", ".promptignore"):
             text = texts.get(filename)
             if text is not None:
-                self.add_layer("", text)
-        directories = sorted({PurePosixPath(name).parent.as_posix() for name in texts if "/" in name})
+                normalized = normalize_ignore_text(text)
+                self.add_layer("", normalized)
+                self.loaded_texts[filename] = normalized
+        directories = sorted(
+            {PurePosixPath(name).parent.as_posix() for name in texts if "/" in name},
+            key=lambda directory: (directory.count("/"), directory),
+        )
         for directory in directories:
+            if self.match_file(f"{directory}/"):
+                continue
             for filename in (".gitignore", ".promptignore"):
-                text = texts.get(f"{directory}/{filename}")
+                key = f"{directory}/{filename}"
+                text = texts.get(key)
                 if text is not None:
-                    self.add_layer(directory, text)
+                    normalized = normalize_ignore_text(text)
+                    self.add_layer(directory, normalized)
+                    self.loaded_texts[key] = normalized
 
     def add_layer(self, directory: str, text: str) -> None:
         """Compile and append one ignore file to a directory layer incrementally."""
@@ -327,7 +338,7 @@ def load_worktree_ignores(
             current = Path(directory)
             relative_dir = current.relative_to(root).as_posix()
             layer = "" if relative_dir == "." else relative_dir
-            load_dir_ignores(current, layer, present=set(filenames))
+            load_dir_ignores(current, layer, present=set(filenames) | set(dirnames))
             dirnames[:] = [
                 name for name in dirnames
                 if not (current / name).is_symlink()
