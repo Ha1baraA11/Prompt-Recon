@@ -173,7 +173,7 @@ def _binds_os(node: ast.AST) -> bool:
     if isinstance(node, ast.Import):
         return any(
             (alias.asname == "os")
-            or (alias.asname is None and alias.name == "os")
+            or (alias.asname is None and alias.name.split(".", 1)[0] == "os")
             for alias in node.names
         )
     if isinstance(node, ast.ImportFrom):
@@ -185,9 +185,17 @@ def _outer_scope_expressions(
     node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef | ast.Lambda,
 ) -> list[ast.expr]:
     """Return expressions evaluated where a definition or lambda is created."""
+    type_param_exprs: list[ast.expr] = []
+    for param in getattr(node, "type_params", ()):
+        bound = getattr(param, "bound", None)
+        if isinstance(bound, ast.expr):
+            type_param_exprs.append(bound)
+        default_value = getattr(param, "default_value", None)
+        if isinstance(default_value, ast.expr):
+            type_param_exprs.append(default_value)
     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
         args = node.args
-        expressions = [*node.decorator_list, *args.defaults]
+        expressions = [*node.decorator_list, *type_param_exprs, *args.defaults]
         expressions.extend(default for default in args.kw_defaults if default is not None)
         expressions.extend(
             argument.annotation
@@ -202,7 +210,7 @@ def _outer_scope_expressions(
             expressions.append(node.returns)
         return expressions
     if isinstance(node, ast.ClassDef):
-        return [*node.decorator_list, *node.bases, *(keyword.value for keyword in node.keywords)]
+        return [*node.decorator_list, *type_param_exprs, *node.bases, *(keyword.value for keyword in node.keywords)]
     expressions = list(node.args.defaults)
     expressions.extend(default for default in node.args.kw_defaults if default is not None)
     return expressions
@@ -238,7 +246,11 @@ def _module_binds_os(tree: ast.Module, *, before_line: int | None) -> bool:
         # A conditional import is not a guaranteed import, but it still only
         # binds the imported module name and is not an unsafe reassignment.
         if isinstance(node, ast.Import):
-            imports_os = any(alias.name == "os" and alias.asname in (None, "os") for alias in node.names)
+            imports_os = any(
+                (alias.asname is None and alias.name.split(".", 1)[0] == "os")
+                or (alias.name == "os" and alias.asname == "os")
+                for alias in node.names
+            )
             rebinds_os = any(alias.asname == "os" and alias.name != "os" for alias in node.names)
             if imports_os and not rebinds_os:
                 return False
@@ -253,7 +265,11 @@ def _module_os_import_before(tree: ast.Module, line_number: int) -> bool:
     return any(
         isinstance(node, ast.Import)
         and (node.end_lineno or node.lineno) < line_number
-        and any(alias.name == "os" and alias.asname in (None, "os") for alias in node.names)
+        and any(
+            (alias.asname is None and alias.name.split(".", 1)[0] == "os")
+            or (alias.name == "os" and alias.asname == "os")
+            for alias in node.names
+        )
         and not any(alias.asname == "os" and alias.name != "os" for alias in node.names)
         for node in tree.body
     )
@@ -279,6 +295,8 @@ def _validate_os_scope(tree: ast.Module, assignment: ast.Assign | ast.AnnAssign,
     chain = _ancestor_chain(tree, assignment)
     scopes = [node for node in chain if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
     for scope in scopes:
+        if any(getattr(param, "name", None) == "os" for param in getattr(scope, "type_params", ())):
+            raise ValueError("cannot safely patch because 'os' is shadowed by a type parameter in enclosing scope")
         if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)):
             args = scope.args
             parameters = [*args.posonlyargs, *args.args, *args.kwonlyargs]
@@ -424,20 +442,21 @@ def plan_python_patch(
     replacement_line = patched_line.rstrip("\r\n")
     preview_bytes = source_line_bytes[:value_start]
     if isinstance(assignment, ast.AnnAssign):
-        annotation_strings = [
+        annotation_literals = [
             node
             for node in ast.walk(assignment.annotation)
             if isinstance(node, ast.Constant)
-            and isinstance(node.value, str)
+            and isinstance(node.value, (str, bytes))
             and node.lineno == node.end_lineno == line_number
             and node.col_offset is not None
             and node.end_col_offset is not None
         ]
-        for node in sorted(annotation_strings, key=lambda item: item.col_offset, reverse=True):
+        for node in sorted(annotation_literals, key=lambda item: item.col_offset, reverse=True):
             assert node.col_offset is not None and node.end_col_offset is not None
+            placeholder = b'b"<redacted>"' if isinstance(node.value, bytes) else b'"<redacted>"'
             preview_bytes = (
                 preview_bytes[: node.col_offset]
-                + b'"<redacted>"'
+                + placeholder
                 + preview_bytes[node.end_col_offset :]
             )
     preview_candidate = (preview_bytes + replacement + source_line_bytes[value_end:]).decode("utf-8").rstrip("\r\n")

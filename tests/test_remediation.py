@@ -652,3 +652,90 @@ def test_python_patch_handles_embedded_quotes_and_escaped_trailing_backslashes(
     exec(compile(path.read_text(encoding="utf-8"), str(path), "exec"), namespace)
     assert namespace["api_key"] == "replacement-value"
     assert value not in path.read_text(encoding="utf-8")
+
+
+def test_dotted_os_import_in_function_is_rejected_while_aliased_and_module_imports_work(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    unsafe = tmp_path / "unsafe.py"
+    unsafe.write_text(
+        "def get_token():\n"
+        '    token = "fixture"\n'
+        "    import os.path\n"
+        "    return token, os.path.sep\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    with pytest.raises(ValueError, match="'os' is bound or deleted"):
+        plan_python_patch(unsafe, line=2)
+
+    aliased = tmp_path / "aliased.py"
+    aliased.write_text(
+        "def get_token():\n"
+        '    token = "fixture"\n'
+        "    import os.path as path_mod\n"
+        "    return token, path_mod.sep\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    monkeypatch.setenv("SECURE_PROMPT_KEY", "from-env")
+    preview = plan_python_patch(aliased, line=2)
+    apply_python_patch(preview)
+    namespace: dict[str, object] = {}
+    exec(compile(aliased.read_text(encoding="utf-8"), str(aliased), "exec"), namespace)
+    assert callable(namespace["get_token"])
+    assert namespace["get_token"]() == ("from-env", os.path.sep)
+
+    module_dotted = tmp_path / "module_dotted.py"
+    module_dotted.write_text(
+        "import os.path\n"
+        'token = "fixture"\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    dotted_preview = plan_python_patch(module_dotted, line=2)
+    assert not dotted_preview.added_import
+    apply_python_patch(dotted_preview)
+    module_ns: dict[str, object] = {}
+    exec(compile(module_dotted.read_text(encoding="utf-8"), str(module_dotted), "exec"), module_ns)
+    assert module_ns["token"] == "from-env"
+
+
+def test_pep695_type_param_named_os_is_rejected(tmp_path: Path):
+    import sys
+
+    if sys.version_info < (3, 12):
+        pytest.skip("PEP 695 type parameters require Python 3.12+")
+
+    for name, source in (
+        ("func.py", 'def get_token[os]():\n    token = "fixture"\n    return token\n'),
+        ("async_func.py", 'async def get_token[os]():\n    token = "fixture"\n    return token\n'),
+        ("cls.py", 'class Box[os]:\n    token = "fixture"\n'),
+    ):
+        path = tmp_path / name
+        path.write_text(source, encoding="utf-8", newline="\n")
+        with pytest.raises(ValueError, match="type parameter"):
+            plan_python_patch(path, line=2)
+
+
+def test_annotated_assignment_preview_redacts_bytes_annotation_literals(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    secret = "secret" + "_value_1234"
+    meta = "extra_meta_" + "987654321"
+    path = tmp_path / "annotated_bytes.py"
+    path.write_text(
+        "from typing import Annotated\n"
+        f'token: Annotated[str, b"{meta}"] = "{secret}"\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+
+    preview = plan_python_patch(path, line=2)
+
+    assert meta not in preview.diff_preview
+    assert secret not in preview.diff_preview
+    assert 'b"<redacted>"' in preview.diff_preview
+    monkeypatch.setenv("SECURE_PROMPT_KEY", "safe")
+    apply_python_patch(preview)
+    assert f'b"{meta}"' in path.read_text(encoding="utf-8")
