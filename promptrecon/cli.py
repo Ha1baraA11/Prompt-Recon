@@ -237,8 +237,15 @@ def _print_scan_diagnostics(args: argparse.Namespace, result: ScanResult, rules:
 def cmd_init(args: argparse.Namespace) -> int:
     requested_path = Path(args.path)
     target = requested_path if str(args.path).endswith(".toml") else requested_path / ".promptrecon.toml"
-    if target.exists() and not args.force:
-        raise FileExistsError(f"{target} already exists; use --force to replace it")
+    try:
+        info = target.lstat()
+    except FileNotFoundError:
+        info = None
+    if info is not None:
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
+            raise ValueError(f"refusing to write unsafe config target: {target}")
+        if not args.force:
+            raise FileExistsError(f"{target} already exists; use --force to replace it")
 
     starter = """# Prompt-Recon configuration.
 # See the Prompt-Recon documentation for scan and rule options.
@@ -263,11 +270,13 @@ max_file_size = 2097152
     temporary_path: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(
-            "w", encoding="utf-8", dir=target.parent, prefix=f".{target.name}.", delete=False
+            "w", encoding="utf-8", newline="\n", dir=target.parent, prefix=f".{target.name}.", delete=False
         ) as handle:
             temporary_path = Path(handle.name)
             handle.write(starter)
             handle.flush()
+        if info is not None:
+            os.chmod(temporary_path, stat.S_IMODE(info.st_mode))
         os.replace(temporary_path, target)
     except BaseException:
         if temporary_path is not None:

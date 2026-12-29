@@ -937,3 +937,64 @@ def test_quiet_report_keeps_errors_on_stderr(capsys: pytest.CaptureFixture[str])
     captured = capsys.readouterr()
     assert captured.out == f"[high] {path}:1 sample_rule [REDACTED]\n"
     assert "Prompt-Recon error: cannot read other.txt" in captured.err
+
+
+def test_init_rejects_unsafe_targets_and_preserves_regular_file_mode(tmp_path: Path):
+    dir_project = tmp_path / "dir_target"
+    dir_project.mkdir()
+    (dir_project / ".promptrecon.toml").mkdir()
+    dir_res = _run("init", str(dir_project), "--force", cwd=tmp_path)
+    assert dir_res.returncode == 2
+    assert "refusing to write unsafe config target" in dir_res.stderr
+    assert (dir_project / ".promptrecon.toml").is_dir()
+
+    hl_project = tmp_path / "hardlink_target"
+    hl_project.mkdir()
+    original = hl_project / "original.toml"
+    original.write_text("[scan]\nmax_file_size = 1024\n", encoding="utf-8", newline="\n")
+    target = hl_project / ".promptrecon.toml"
+    try:
+        os.link(original, target)
+    except (OSError, NotImplementedError):
+        pass
+    else:
+        hl_res = _run("init", str(hl_project), "--force", cwd=tmp_path)
+        assert hl_res.returncode == 2
+        assert "refusing to write unsafe config target" in hl_res.stderr
+        assert target.lstat().st_nlink == 2
+
+    sym_project = tmp_path / "symlink_target"
+    sym_project.mkdir()
+    dangling = sym_project / ".promptrecon.toml"
+    try:
+        dangling.symlink_to(sym_project / "missing.toml")
+    except (OSError, NotImplementedError):
+        pass
+    else:
+        dangling_res = _run("init", str(sym_project), cwd=tmp_path)
+        assert dangling_res.returncode == 2
+        assert "refusing to write unsafe config target" in dangling_res.stderr
+        assert dangling.is_symlink()
+
+        live_project = tmp_path / "live_symlink"
+        live_project.mkdir()
+        victim = tmp_path / "victim.toml"
+        victim.write_text("[scan]\nexclude = ['keep']\n", encoding="utf-8", newline="\n")
+        live = live_project / ".promptrecon.toml"
+        live.symlink_to(victim)
+        live_res = _run("init", str(live_project), "--force", cwd=tmp_path)
+        assert live_res.returncode == 2
+        assert "refusing to write unsafe config target" in live_res.stderr
+        assert live.is_symlink()
+        assert victim.read_text(encoding="utf-8") == "[scan]\nexclude = ['keep']\n"
+
+    mode_project = tmp_path / "mode_target"
+    mode_project.mkdir()
+    cfg = mode_project / ".promptrecon.toml"
+    cfg.write_text("[scan]\nexclude = []\n", encoding="utf-8", newline="\n")
+    if os.name != "nt":
+        os.chmod(cfg, 0o600)
+    force_res = _run("init", str(mode_project), "--force", cwd=tmp_path)
+    assert force_res.returncode == 0, force_res.stderr
+    if os.name != "nt":
+        assert (cfg.stat().st_mode & 0o777) == 0o600

@@ -2301,3 +2301,44 @@ def test_directory_ignore_paths_rejected_across_scan_and_doctor_scopes(tmp_path:
             for target in targets:
                 result = invoke(project, command, target)
                 assert result.returncode == 2, (case, command, target, result.stderr)
+
+
+@pytest.mark.parametrize(
+    "relative_output",
+    [
+        ".GIT/hooks/pre-commit",
+        ".Git/injected.json",
+        ".GITIGNORE",
+        ".PROMPTIGNORE",
+        "nested/missing/.GITIGNORE",
+        ".PROMPTRECON.TOML",
+        ".PROMPTRECON.BASELINE.JSON",
+    ],
+)
+def test_report_output_rejects_case_variants_of_git_and_reserved_files(
+    tmp_path: Path, relative_output: str,
+):
+    project = tmp_path / "case_project"
+    project.mkdir()
+    env = {
+        **os.environ,
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_SYSTEM": os.devnull,
+        "GIT_CONFIG_NOSYSTEM": "1",
+    }
+    subprocess.run(
+        ["git", "-c", "core.fsmonitor=false", "init", "-q"],
+        cwd=project, env=env, check=True, capture_output=True,
+    )
+    (project / "clean.py").write_text("value = 1\n", encoding="utf-8", newline="\n")
+    destination = project / relative_output
+
+    result = subprocess.run(
+        [sys.executable, "-m", "promptrecon", "scan", str(project), "--format", "json", "--output", str(destination)],
+        cwd=tmp_path, env=env, capture_output=True, text=True, timeout=10,
+    )
+
+    assert result.returncode == 2, result.stderr
+    assert not destination.exists()
+    assert not (project / "nested").exists()
+    assert not (project / ".git" / "hooks" / "pre-commit").exists()

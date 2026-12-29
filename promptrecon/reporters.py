@@ -444,16 +444,26 @@ def render_report(
                 raise ValueError(f"refusing to overwrite protected input/state file: {destination}")
         destination_resolved = destination.resolve()
         destination_parent_name = destination.parent.resolve() / destination.name
-        if ".git" in destination_resolved.parts or ".git" in destination.parts:
+        if any(part.casefold() == ".git" for part in (*destination_resolved.parts, *destination.parts)):
             raise ValueError(f"refusing to write report inside a .git directory: {destination}")
 
+        case_insensitive_fs = sys.platform == "darwin" or os.name == "nt"
         resolved_protected_roots = tuple(root.resolve() for root in protected_roots)
         reserved_ignore_names = {".gitignore", ".promptignore"}
         if (
-            destination_resolved.name in reserved_ignore_names
-            or destination.name in reserved_ignore_names
+            destination_resolved.name.casefold() in reserved_ignore_names
+            or destination.name.casefold() in reserved_ignore_names
         ) and any(
             destination_resolved.is_relative_to(root) or destination_parent_name.is_relative_to(root)
+            for root in resolved_protected_roots
+        ):
+            raise ValueError(f"refusing to overwrite protected input/state file: {destination}")
+        reserved_root_names = {".promptrecon.toml", ".promptrecon.baseline.json"}
+        if (
+            destination_resolved.name.casefold() in reserved_root_names
+            or destination.name.casefold() in reserved_root_names
+        ) and any(
+            destination_resolved.parent == root or destination_parent_name.parent == root
             for root in resolved_protected_roots
         ):
             raise ValueError(f"refusing to overwrite protected input/state file: {destination}")
@@ -494,6 +504,11 @@ def render_report(
         def matches_protected(candidate: Path) -> bool:
             candidate_resolved, candidate_stat = candidate_cache[candidate]
             if destination_resolved == candidate_resolved:
+                return True
+            if case_insensitive_fs and (
+                str(destination_resolved).casefold() == str(candidate_resolved).casefold()
+                or str(destination_parent_name).casefold() == str(candidate_resolved).casefold()
+            ):
                 return True
             return (
                 destination_stat is not None
