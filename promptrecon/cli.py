@@ -276,7 +276,7 @@ max_file_size = 2097152
     temporary_path: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(
-            "w", encoding="utf-8", newline="\n", dir=target.parent, prefix=f".{target.name}.", delete=False
+            "w", encoding="utf-8", dir=target.parent, prefix=f".{target.name}.", delete=False
         ) as handle:
             temporary_path = Path(handle.name)
             handle.write(starter)
