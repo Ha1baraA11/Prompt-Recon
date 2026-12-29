@@ -67,7 +67,7 @@ severity = "high"
 [[rule]]
 id = "private_key"
 description = "Private key material"
-pattern = '''-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----(?:[\s\S]{1,8192}?-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----)?'''
+pattern = '''-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY(?: BLOCK)?-----(?:[\s\S]{1,8192}?-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY(?: BLOCK)?-----)?'''
 severity = "critical"
 
 [[rule]]
@@ -80,7 +80,7 @@ confidence = 0.75
 [[rule]]
 id = "database_url"
 description = "Credential-bearing database or message broker URL"
-pattern = '''\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|rediss|amqps?):\/\/[^\s:@/]+:[^\s@/]+@'''
+pattern = '''\b(?:(?:postgres(?:ql)?|mysql)(?:\+[A-Za-z0-9_.-]+)?|mongodb(?:\+srv)?|amqps?):\/\/[^\s:@/]+:[^\s@/]+@|\b(?:rediss?):\/\/[^\s:@/]*:[^\s@/]+@'''
 severity = "high"
 
 [[rule]]
@@ -134,7 +134,7 @@ severity = "critical"
 [[rule]]
 id = "cloudflare_api_token"
 description = "Cloudflare API token assignment"
-pattern = '''(?:\bcloudflare[_-]?(?:api[_-]?)?token\s*[:=]\s*["']?([A-Za-z0-9_-]{32,})["']?)'''
+pattern = '''(?:\bcloudflare[_-]?(?:api[_-]?)?token["']?\s*[:=]\s*["']?([A-Za-z0-9_-]{32,})["']?)'''
 severity = "high"
 secret_group = 1
 

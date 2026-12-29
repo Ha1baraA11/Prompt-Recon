@@ -446,3 +446,71 @@ def test_generic_secret_allows_trailing_apostrophes_on_same_line(
     assert len(matches) == 1
     assert matches[0].rule.id == "generic_secret"
     assert matches[0].secret == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "expected_rule", "expected_secret"),
+    [
+        ("api" + '_key = b"' + "bytes_secret_" + '1234"', "generic_secret", "bytes_secret_1234"),
+        ("api" + "_key = b'" + "bytes_secret_" + "1234'", "generic_secret", "bytes_secret_1234"),
+        ("api" + '_key = r"' + "raw_secret_" + '1234"', "generic_secret", "raw_secret_1234"),
+        ("api" + '_key = rb"' + "raw_bytes_" + '1234"', "generic_secret", "raw_bytes_1234"),
+        ("api" + '_key = u"' + "unicode_val_" + '1234"', "generic_secret", "unicode_val_1234"),
+        ("pass" + 'word = """' + "triple_secret_" + '1234"""', "generic_secret", "triple_secret_1234"),
+        ("pass" + "word = '''" + "triple_secret_" + "1234'''", "generic_secret", "triple_secret_1234"),
+        ("db_" + "password: 'it''s_my_secret_" + "1234'", "generic_secret", "it''s_my_secret_1234"),
+        ("pass" + "word = '" + "literal_val" + "\\' # don't share", "generic_secret", "literal_val\\"),
+        (
+            '{"cloudflare_' + 'api_token": "' + "cf_token_" + "a" * 32 + '"}',
+            "cloudflare_api_token",
+            "cf_token_" + "a" * 32,
+        ),
+        (
+            "REDIS_URL=redis://:" + "supersecret" + "1234@redis.example.invalid:6379/0",
+            "database_url",
+            "redis:" + "//:" + "supersecret1234@",
+        ),
+        (
+            "DB_URL=postgresql+psycopg2://admin:" + "supersecret" + "1234@db.example.invalid:5432/prod",
+            "database_url",
+            "postgresql+psycopg2:" + "//admin:" + "supersecret1234@",
+        ),
+        (
+            "DB_URL=mysql+pymysql://admin:" + "supersecret" + "1234@db.example.invalid:3306/prod",
+            "database_url",
+            "mysql+pymysql:" + "//admin:" + "supersecret1234@",
+        ),
+        (
+            "-----BEGIN PGP " + "PRIVATE KEY BLOCK-----\nAAAA\n-----END PGP " + "PRIVATE KEY BLOCK-----",
+            "private_key",
+            "-----BEGIN PGP " + "PRIVATE KEY BLOCK-----\nAAAA\n-----END PGP " + "PRIVATE KEY BLOCK-----",
+        ),
+    ],
+)
+def test_expanded_python_yaml_toml_and_provider_credential_formats(
+    text: str, expected_rule: str, expected_secret: str,
+) -> None:
+    matches = match_content(text, builtin_rules())
+
+    assert len(matches) == 1
+    assert matches[0].rule.id == expected_rule
+    assert matches[0].secret == expected_secret
+
+
+def test_expanded_rules_keep_negative_boundaries_and_linear_stress() -> None:
+    import time
+
+    negatives = [
+        "api" + '_key = f"Bearer {token}"',
+        "pass" + 'word = """short"""',
+        "api" + "_key = '', desc = 'another_long_ordinary'",
+        "REDIS_URL=redis://redis.example.invalid:6379/0",
+    ]
+    for sample in negatives:
+        assert match_content(sample, builtin_rules()) == []
+
+    started = time.perf_counter()
+    assert match_content("api" + '_key = """' + "x" * 20_000, builtin_rules()) == []
+    assert match_content("api" + "_key: '" + "''a" * 5_000, builtin_rules()) == []
+    assert len(match_content("api" + "_key: '" + "''a" * 5_000 + "'", builtin_rules())) == 1
+    assert time.perf_counter() - started < 1.0
