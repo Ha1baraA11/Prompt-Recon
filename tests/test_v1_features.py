@@ -2342,3 +2342,46 @@ def test_report_output_rejects_case_variants_of_git_and_reserved_files(
     assert not destination.exists()
     assert not (project / "nested").exists()
     assert not (project / ".git" / "hooks" / "pre-commit").exists()
+
+
+def test_report_output_protects_pruned_nested_files_via_differently_cased_parent_path(
+    tmp_path: Path,
+):
+    if sys.platform != "darwin" and os.name != "nt":
+        pytest.skip("case-insensitive parent-path containment applies to macOS and Windows")
+
+    project = tmp_path / "MixedCaseProject"
+    nested = project / "Nested"
+    nested.mkdir(parents=True)
+    env = {
+        **os.environ,
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_SYSTEM": os.devnull,
+        "GIT_CONFIG_NOSYSTEM": "1",
+    }
+    subprocess.run(
+        ["git", "-c", "core.fsmonitor=false", "init", "-q"],
+        cwd=project, env=env, check=True, capture_output=True,
+    )
+    (project / ".promptignore").write_text("Nested/\n", encoding="utf-8", newline="\n")
+    (project / "clean.py").write_text("value = 1\n", encoding="utf-8", newline="\n")
+    nested_gitignore = nested / ".gitignore"
+    nested_gitignore.write_text("keep-me.tmp\n", encoding="utf-8", newline="\n")
+    nested_note = nested / "note.txt"
+    nested_note.write_text("important note\n", encoding="utf-8", newline="\n")
+
+    alt_project = tmp_path / "mixedcaseproject"
+    for target_output in (
+        alt_project / "nested" / ".GITIGNORE",
+        alt_project / "nested" / "NOTE.TXT",
+        alt_project / ".PROMPTRECON.TOML",
+    ):
+        result = subprocess.run(
+            [sys.executable, "-m", "promptrecon", "scan", str(project), "--format", "json", "--output", str(target_output)],
+            cwd=tmp_path, env=env, capture_output=True, text=True, timeout=10,
+        )
+        assert result.returncode == 2, (target_output, result.stderr)
+
+    assert nested_gitignore.read_text(encoding="utf-8") == "keep-me.tmp\n"
+    assert nested_note.read_text(encoding="utf-8") == "important note\n"
+    assert not (project / ".promptrecon.toml").exists()

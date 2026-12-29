@@ -514,3 +514,47 @@ def test_expanded_rules_keep_negative_boundaries_and_linear_stress() -> None:
     assert match_content("api" + "_key: '" + "''a" * 5_000, builtin_rules()) == []
     assert len(match_content("api" + "_key: '" + "''a" * 5_000 + "'", builtin_rules())) == 1
     assert time.perf_counter() - started < 1.0
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("pass" + "word: 'abcde'';longsecret'", "abcde'';longsecret"),
+        ("pass" + "word: 'abcde'',longsecret'", "abcde'',longsecret"),
+        ("pass" + "word: 'abcde''#longsecret'", "abcde''#longsecret"),
+        ("pass" + "word: 'abcde''}longsecret'", "abcde''}longsecret"),
+        ("pass" + "word: 'abcde'']longsecret'", "abcde'']longsecret"),
+        ("pass" + "word: 'abcde'')longsecret'", "abcde'')longsecret"),
+        ("pass" + "word: 'abcdefgh'''", "abcdefgh''"),
+        ("pass" + "word: 'abcdefgh''' # don't share", "abcdefgh''"),
+        ("pass" + "word: '123456'''", "123456''"),
+        ("pass" + "word: '''abcdefgh'", "''abcdefgh"),
+    ],
+)
+def test_generic_secret_preserves_yaml_doubled_apostrophes_before_punctuation_and_at_end(
+    text: str, expected: str,
+) -> None:
+    matches = match_content(text, builtin_rules())
+    findings = scan_content(text, builtin_rules(), "config.yaml")
+
+    assert len(matches) == 1
+    assert matches[0].rule.id == "generic_secret"
+    assert matches[0].secret == expected
+    assert len(findings) == 1
+    assert findings[0].fingerprint == fingerprint("generic_secret", "config.yaml", expected)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "pass" + "word: '12345'''",
+        "pass" + "word = '''1234567'''",
+        "pass" + "word = '''short'''",
+        "pass" + "word = 'abcdefgh''",
+        "pass" + "word: 'abcde'';longsecret' + suffix",
+    ],
+)
+def test_generic_secret_rejects_short_triple_quotes_and_malformed_doubled_quotes(
+    text: str,
+) -> None:
+    assert match_content(text, builtin_rules()) == []

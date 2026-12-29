@@ -389,6 +389,24 @@ def render_console(result: ScanResult, *, console: Console | None = None, quiet:
     console.print(summary + ".")
 
 
+def _path_parts(path: Path, *, case_insensitive: bool) -> tuple[str, ...]:
+    return tuple(part.casefold() for part in path.parts) if case_insensitive else path.parts
+
+
+def _path_equals(left: Path, right: Path, *, case_insensitive: bool) -> bool:
+    return _path_parts(left, case_insensitive=case_insensitive) == _path_parts(
+        right, case_insensitive=case_insensitive
+    )
+
+
+def _path_is_relative_to(path: Path, root: Path, *, case_insensitive: bool) -> bool:
+    if not case_insensitive:
+        return path.is_relative_to(root)
+    path_parts = _path_parts(path, case_insensitive=True)
+    root_parts = _path_parts(root, case_insensitive=True)
+    return len(path_parts) >= len(root_parts) and path_parts[: len(root_parts)] == root_parts
+
+
 def render_report(
     result: ScanResult,
     fmt: str,
@@ -454,7 +472,8 @@ def render_report(
             destination_resolved.name.casefold() in reserved_ignore_names
             or destination.name.casefold() in reserved_ignore_names
         ) and any(
-            destination_resolved.is_relative_to(root) or destination_parent_name.is_relative_to(root)
+            _path_is_relative_to(destination_resolved, root, case_insensitive=case_insensitive_fs)
+            or _path_is_relative_to(destination_parent_name, root, case_insensitive=case_insensitive_fs)
             for root in resolved_protected_roots
         ):
             raise ValueError(f"refusing to overwrite protected input/state file: {destination}")
@@ -463,7 +482,8 @@ def render_report(
             destination_resolved.name.casefold() in reserved_root_names
             or destination.name.casefold() in reserved_root_names
         ) and any(
-            destination_resolved.parent == root or destination_parent_name.parent == root
+            _path_equals(destination_resolved.parent, root, case_insensitive=case_insensitive_fs)
+            or _path_equals(destination_parent_name.parent, root, case_insensitive=case_insensitive_fs)
             for root in resolved_protected_roots
         ):
             raise ValueError(f"refusing to overwrite protected input/state file: {destination}")
@@ -503,11 +523,10 @@ def render_report(
 
         def matches_protected(candidate: Path) -> bool:
             candidate_resolved, candidate_stat = candidate_cache[candidate]
-            if destination_resolved == candidate_resolved:
+            if _path_equals(destination_resolved, candidate_resolved, case_insensitive=case_insensitive_fs):
                 return True
-            if case_insensitive_fs and (
-                str(destination_resolved).casefold() == str(candidate_resolved).casefold()
-                or str(destination_parent_name).casefold() == str(candidate_resolved).casefold()
+            if case_insensitive_fs and _path_equals(
+                destination_parent_name, candidate_resolved, case_insensitive=True
             ):
                 return True
             return (
@@ -521,7 +540,9 @@ def render_report(
 
         matches_protected_path = any(matches_protected(candidate) for candidate in protected_paths)
         within_protected_root = destination_exists and any(
-            destination_resolved.is_relative_to(root) for root in resolved_protected_roots
+            _path_is_relative_to(destination_resolved, root, case_insensitive=case_insensitive_fs)
+            or _path_is_relative_to(destination_parent_name, root, case_insensitive=case_insensitive_fs)
+            for root in resolved_protected_roots
         )
         if matches_protected_path or within_protected_root:
             # A report reached through an alias is still an input file. Only
