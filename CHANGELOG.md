@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Hardened report `--output` path protection on case-insensitive filesystems (macOS/Windows) by rejecting case variants of `.git/` segments and reserved `.gitignore`, `.promptignore`, `.promptrecon.toml`, and `.promptrecon.baseline.json` targets before creating directories.
+- Hardened `promptrecon init` with `lstat()` target validation to refuse symlinks (including dangling symlinks), directories, non-regular files, and multi-hardlink files while preserving file modes on `--force`.
+- Fixed Python AST remediation scope checks to reject function-local dotted `import os.*` bindings and Python 3.12+ PEP 695 type parameters named `os`, and redacted `bytes` literals inside `AnnAssign` annotation previews.
+- Expanded built-in rule detection for Python `b""`/`r""`/`rb""`/`u""` and single-line triple-quoted secrets, YAML doubled single quotes (`''`), TOML literal trailing backslashes before apostrophe comments, SQLAlchemy driver database URLs, empty-username Redis URLs, quoted JSON `cloudflare_api_token` keys, and PGP private key blocks.
+- Aligned `doctor` to report non-regular targets (such as FIFOs) and unreadable subdirectories consistently with `scan`, prechecked oversized staged/history Git blobs for binary NUL headers before counting `unverified_files`, and rejected conflicting legacy output flags (`--jsonl`/`--csv`/`--md`).
+
 ## 1.1.3 - 2026-12-15
 
 - Expanded prefixed quoted and unquoted credential detection across `.env`, YAML, JSON, TOML, and Python for `generic_secret` and `env_secret`, including values containing opposite quotes, backslash escapes, and consecutive backslashes without bleeding across fields or matching string-concatenation templates.

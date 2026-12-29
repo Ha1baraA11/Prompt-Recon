@@ -303,6 +303,7 @@ def load_worktree_ignores(
     excludes: Iterable[str] = (),
     *,
     target_rel: str | None = None,
+    strict_walk: bool = False,
 ) -> tuple[dict[str, str], LayeredIgnoreMatcher]:
     """Incrementally load and compile in-scope worktree ignore files once each."""
     result: dict[str, str] = {}
@@ -330,8 +331,10 @@ def load_worktree_ignores(
             result[key] = normalized
             matcher.add_layer(layer, normalized)
 
-    def onerror(_exc: OSError) -> None:
-        return
+    def onerror(exc: OSError) -> None:
+        if strict_walk:
+            directory = exc.filename or str(root)
+            raise ValueError(f"cannot read directory {directory}: {exc}") from exc
 
     def walk_tree(start: Path) -> None:
         for directory, dirnames, filenames in os.walk(start, topdown=True, followlinks=False, onerror=onerror):

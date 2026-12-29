@@ -1618,3 +1618,25 @@ def test_staged_ignore_file_reader_keeps_one_listing_and_one_batch_read(tmp_path
 
     assert git_scanning.staged_ignore_file_texts(tmp_path) == {}
     assert calls == ["ls-files", "batch"]
+
+
+def test_oversized_binary_vs_text_blobs_match_worktree_unverified_counts(tmp_path: Path):
+    root = _repo(tmp_path)
+    (root / "image.bin").write_bytes(b"\x89PNG\r\n\x1a\n\x00" + b"\x00" * 2048)
+    (root / "large.txt").write_text("plain text line\n" * 200, encoding="utf-8", newline="\n")
+    _git(root, "add", "image.bin", "large.txt")
+
+    options = ScanOptions(root=root, max_file_size=1024, project_root=root)
+    ignore = build_ignore_spec(root, ())
+    rules = builtin_rules()
+
+    worktree_result = scan_worktree(options, rules, ignore)
+    staged_result = git_scanning.scan_staged(root, options, rules, ignore)
+    _commit(root, "add oversized binary and text files")
+    history_result = git_scanning.scan_history(root, options, rules, ignore)
+
+    assert worktree_result.unverified_files == 1
+    assert staged_result.unverified_files == 1
+    assert history_result.unverified_files == 1
+    assert staged_result.skipped_files == 2
+    assert history_result.skipped_files == 2

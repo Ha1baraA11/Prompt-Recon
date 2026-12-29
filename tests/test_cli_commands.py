@@ -998,3 +998,44 @@ def test_init_rejects_unsafe_targets_and_preserves_regular_file_mode(tmp_path: P
     assert force_res.returncode == 0, force_res.stderr
     if os.name != "nt":
         assert (cfg.stat().st_mode & 0o777) == 0o600
+
+
+def test_scan_rejects_multiple_legacy_output_flags(tmp_path: Path):
+    project = tmp_path / "legacy_flags"
+    project.mkdir()
+    (project / "clean.py").write_text("value = 1\n", encoding="utf-8", newline="\n")
+    jsonl_out = tmp_path / "report.jsonl"
+    csv_out = tmp_path / "report.csv"
+
+    result = _run("scan", str(project), "--jsonl", str(jsonl_out), "--csv", str(csv_out), cwd=tmp_path)
+
+    assert result.returncode == 2
+    assert "multiple legacy output flags cannot be combined" in result.stderr
+    assert not jsonl_out.exists()
+    assert not csv_out.exists()
+
+
+def test_doctor_reports_fifo_target_and_unreadable_subdirectory_errors(tmp_path: Path):
+    if os.name == "nt":
+        pytest.skip("FIFO and POSIX chmod 000 checks are POSIX-only")
+
+    fifo_dir = tmp_path / "fifo_case"
+    fifo_dir.mkdir()
+    fifo = fifo_dir / "pipe"
+    os.mkfifo(fifo)
+    fifo_res = _run("doctor", str(fifo), cwd=tmp_path)
+    assert fifo_res.returncode == 2
+    assert "[ERROR] Target:" in fifo_res.stdout
+    assert "not a regular file or directory" in fifo_res.stdout
+
+    locked_project = tmp_path / "locked_case"
+    locked_sub = locked_project / "locked"
+    locked_sub.mkdir(parents=True)
+    (locked_sub / ".promptignore").write_text("[z-a]\n", encoding="utf-8", newline="\n")
+    os.chmod(locked_sub, 0o000)
+    try:
+        doctor_res = _run("doctor", str(locked_project), cwd=tmp_path)
+    finally:
+        os.chmod(locked_sub, 0o755)
+    assert doctor_res.returncode == 2
+    assert "[ERROR] Ignore configuration:" in doctor_res.stdout

@@ -416,6 +416,32 @@ def _batch_read_blobs(root: Path, object_ids: Sequence[str]) -> dict[str, bytes]
     return blobs
 
 
+def _is_binary_blob(root: Path, object_id: str) -> bool:
+    """Inspect only the leading 4 KiB of an oversized blob for NUL bytes."""
+    proc = subprocess.Popen(
+        ["git", "-c", "core.fsmonitor=false", "cat-file", "blob", object_id],
+        cwd=root,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
+    stdout = proc.stdout
+    assert stdout is not None
+    try:
+        head = stdout.read(4096)
+    except OSError:
+        head = b""
+    finally:
+        stdout.close()
+        if proc.poll() is None:
+            proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+    return b"\0" in head
+
+
 def _staged_target_is_file(root: Path, target_rel: str | None) -> bool:
     if target_rel is None:
         return False
@@ -575,7 +601,8 @@ def scan_staged(
             continue
         if object_size > options.max_file_size:
             result.skipped_files += 1
-            result.unverified_files += 1
+            if not _is_binary_blob(root, object_id):
+                result.unverified_files += 1
             continue
         eligible_specs.append(object_id)
         eligible_paths.append(path)
@@ -683,7 +710,8 @@ def scan_history(
             count = len(tip_non_ignored_paths.get(object_id, ())) or len(hint_non_ignored_paths.get(object_id, ()))
             ignored_count = len(tip_ignored_paths.get(object_id, ())) or len(hint_ignored_paths.get(object_id, ()))
             result.skipped_files += count + ignored_count or 1
-            result.unverified_files += count or (0 if ignored_count else 1)
+            if not _is_binary_blob(root, object_id):
+                result.unverified_files += count or (0 if ignored_count else 1)
             continue
         eligible_oids.append(object_id)
 

@@ -178,11 +178,17 @@ def cmd_scan(args: argparse.Namespace) -> int:
 
     fmt = args.format
     output = args.output
-    for legacy, legacy_format in ((args.jsonl, "jsonl"), (args.csv, "csv"), (args.md, "markdown")):
-        if legacy:
-            if args.format != "console" or args.output:
-                raise ValueError("legacy output flags cannot be combined with --format/--output")
-            fmt, output = legacy_format, legacy
+    legacy_flags = [
+        (legacy, legacy_format)
+        for legacy, legacy_format in ((args.jsonl, "jsonl"), (args.csv, "csv"), (args.md, "markdown"))
+        if legacy
+    ]
+    if len(legacy_flags) > 1:
+        raise ValueError("multiple legacy output flags cannot be combined")
+    if legacy_flags:
+        if args.format != "console" or args.output:
+            raise ValueError("legacy output flags cannot be combined with --format/--output")
+        output, fmt = legacy_flags[0]
     if args.verbose:
         _print_scan_diagnostics(args, result, rules)
     render_report(
@@ -389,13 +395,16 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         f"[OK] Prompt-Recon {__version__} on Python "
         f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
     )
-    if target.exists():
+    if target.exists() and (target.is_file() or target.is_dir()):
         print(f"[OK] Target: {target} exists")
+    elif target.exists():
+        print(f"[ERROR] Target: {target} is not a regular file or directory")
+        errors += 1
     else:
         print(f"[ERROR] Target: {target} does not exist")
         errors += 1
 
-    config_root = context.project_root if context is not None else (target.parent if target.is_file() else target)
+    config_root = context.project_root if context is not None else (target.parent if target.exists() and not target.is_dir() else target)
     config_path = context.config_path if context is not None else (Path(args.config) if args.config else config_root / ".promptrecon.toml")
     try:
         config = load_config(config_path, require_exists=bool(args.config))
@@ -411,7 +420,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
     doctor_scope = None if context is None or context.relative_target == "." else context.relative_target
     try:
-        load_worktree_ignores(config_root, config.excludes, target_rel=doctor_scope)
+        load_worktree_ignores(config_root, config.excludes, target_rel=doctor_scope, strict_walk=True)
     except (OSError, ValueError) as exc:
         print(f"[ERROR] Ignore configuration: {exc}")
         errors += 1
